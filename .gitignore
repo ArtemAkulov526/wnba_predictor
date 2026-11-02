@@ -6,6 +6,15 @@ __pycache__/
 models/
 .pytest_cache/
 
+# private: tests and working notes (docs/OFFSEASON_* are left out on purpose; stage by explicit path)
+tests/
+CLAUDE.md
+CHANGELOG.md
+docs/COMPARISON.md
+docs/GAME_DAY.md
+docs/NBA.md
+docs/OFFSEASON_RESULTS.md
+
 # local data (scraped archives, odds snapshots, betting logs); only samples are tracked
 data/*
 !data/samples/
