@@ -38,7 +38,13 @@ MARKETS = {"очки": "pts", "підбирання": "reb", "асист": "ast"
 LADDER_CODES = {"P": "pts", "R": "reb", "A": "ast", "T": "fg3m"}
 # bookmaker name -> roster name, where spelling alone can't find her
 ALIASES = {"Ніа Коффі": "Nia Brodie",          # Nia Coffey, listed as Brodie from 2026
-           "Джекі Янг": "Jackie Young"}
+           "Nia Coffey": "Nia Brodie",
+           "Джекі Янг": "Jackie Young",
+           # bookmaker spellings no similarity score can reach
+           "Пейдж Бекерз": "Paige Bueckers",
+           "Лексі Халл": "Lexie Hull",
+           "Енджел Ріс": "Angel Reese",
+           "Хань Сюй": "Han Xu"}
 
 TRANSLIT = {
     "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ye",
@@ -173,6 +179,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description="Read prop lines from a saved bookmaker page.")
     ap.add_argument("html", type=Path)
+    ap.add_argument("--bookmaker", help="whose odds these are, stored with --log, e.g. ggbet")
     ap.add_argument("--home", required=True)
     ap.add_argument("--away", required=True)
     ap.add_argument("--date", type=date.fromisoformat, required=True, help="US game date")
@@ -223,8 +230,10 @@ def main() -> None:
         logger.info("closing odds stored for %d logged props; %d not in the log "
                     "(new, or the line moved)", done, skipped)
     elif args.log:
+        from wnba.doctor import warn_if_stale
         from wnba.ml import props_log
-        props_log.add_file(csv, auto_injuries=args.auto_injuries)
+        warn_if_stale()
+        props_log.add_file(csv, auto_injuries=args.auto_injuries, bookmaker=args.bookmaker)
         print()
         props_log.rank_pending()
 

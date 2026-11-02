@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -56,32 +57,46 @@ def parse_return(est_return: str | None, reference: date) -> Optional[date]:
     return parsed
 
 
+# Words that state a game status. Whole words: "improbable" is not "probable".
+STATUS_WORDS = re.compile(
+    r"\b(?P<out>ruled out|will not play|won't play|improbable)\b"
+    r"|\b(?P<doubtful>doubtful)\b"
+    r"|\b(?P<probable>probable)\b"
+    r"|\b(?P<questionable>questionable|game-time|game time)\b")
+
+
+def _stated_status(text: str) -> Optional[str]:
+    """The status `text` states; with several, the latest word decides."""
+    found = None
+    for m in STATUS_WORDS.finditer(text.lower()):
+        found = m.lastgroup
+    return found
+
+
 def classify(status: str, comment: str | None = None,
              est_return: str | None = None,
              game_date: date | None = None) -> str:
-    """ESPN listing -> 'out', 'questionable' or 'probable' for a given game.
+    """ESPN listing -> 'out', 'doubtful', 'questionable' or 'probable' for a game.
 
     The status column lags the comment. Real example (2026-09-21): Kahleah
     Copper listed "Out" while the comment dated the day before said she was
     "probable for Monday's meeting with the Wings". So, in priority order:
 
       1. the comment's own game-status words (probable / questionable /
-         doubtful / game-time decision),
-      2. a "Day-To-Day" status,
+         doubtful / game-time decision / ruled out), the latest one deciding,
+      2. the status column's own words, or a "Day-To-Day" status,
       3. an estimated return on or before the game date -> the listing is
          probably stale (it may describe a game already played), so treat as
          questionable rather than certainly out,
       4. otherwise out.
     """
-    c = (comment or "").lower()
-    # Known issues (audit 6.3/6.4, fix after the season -- they change
-    # predictions): "doubtful" is treated as questionable (plays ~43% instead of
-    # ~5%), "probable" is a substring match, and "ruled out" later in a comment
-    # does not override an earlier "probable".
-    if "probable" in c:
-        return "probable"
-    if any(w in c for w in ("questionable", "doubtful", "game-time", "game time")):
-        return "questionable"
+    stated = _stated_status(comment or "")
+    if stated is not None:
+        return stated
+    # A stale "Out" must not end the search here: rules 3 and 4 still apply to it.
+    stated = _stated_status(status or "")
+    if stated is not None:
+        return stated
     if "day" in (status or "").lower():
         return "questionable"
     if game_date is not None:
@@ -185,10 +200,13 @@ def archive(report: pd.DataFrame, path: Path = ARCHIVE_PATH,
 
 def split_for_team(report: pd.DataFrame, team: str,
                    game_date: date) -> Dict[str, List[str]]:
-    """{'out': [...], 'questionable': [...], 'probable': [...]} for one team."""
+    """{'out': [...], 'questionable': [...], 'probable': [...]} for one team, plus
+    'doubtful' when anyone is."""
     sub = with_availability(report[report["team"] == team], game_date)
-    return {k: sub.loc[sub["availability"] == k, "player"].tolist()
-            for k in ("out", "questionable", "probable")}
+    split = {k: sub.loc[sub["availability"] == k, "player"].tolist()
+             for k in ("out", "questionable", "probable")}
+    doubtful = sub.loc[sub["availability"] == "doubtful", "player"].tolist()
+    return {**split, "doubtful": doubtful} if doubtful else split
 
 
 def main() -> None:
