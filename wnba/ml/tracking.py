@@ -21,6 +21,7 @@ Usage:
     python -m wnba.ml.tracking result --home IND --away WAS --date 2026-09-22 \\
         --home-pts 77 --away-pts 93             # enter a final score by hand
     python -m wnba.ml.tracking grade            # or fill results from game_logs
+    python -m wnba.ml.tracking grade --espn     # and from ESPN, when game_logs lags
     python -m wnba.ml.tracking report           # model vs you, overall and by tag
     python -m wnba.ml.tracking list             # every logged game
 
@@ -33,7 +34,7 @@ import argparse
 import logging
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -42,8 +43,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from wnba.paths import DATA_DIR
-from wnba.dates import us_today
-from wnba.csvio import write_csv
+from wnba.dates import current_season, us_today
+from wnba.csvio import add_column, write_csv
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,14 @@ COLUMNS = [
     "closing_home_spread", "closing_home_odds", "closing_away_odds",
     "closing_home_prob",
     "home_pts", "away_pts", "home_won", "result_source",
-    "created_at", "graded_at",
+    "created_at", "graded_at", "bookmaker", "auto_tags",
 ]
+LIKED_PATH = DATA_DIR / "teams_i_like.csv"
+LIKED_COLUMNS = ["team", "reason", "since", "until"]
+# Which bookmaker's odds a row logged before the column existed carries, by date. Earlier
+# rows with odds default to VBet; the owner confirms that label before the 2027 season.
+BOOKMAKER_BY_DATE = {"2026-10-26": "ggbet", "2026-10-29": "ggbet", "2026-10-31": "beton"}
+LAST_UNLABELLED_DATE = "2026-10-31"
 # Spread of final margins around the closing line, fitted on 2026 (12.7 pts);
 # used when the lines file has too few finished games to fit its own.
 DEFAULT_MARGIN_SIGMA = 12.7
@@ -153,6 +160,26 @@ def expected_value(prob: float, odds: float) -> float:
     return prob * odds - 1.0
 
 
+def price_check(your_prob: Optional[float], odds: float, other_odds: Optional[float],
+                model_prob: Optional[float] = None) -> str:
+    """One line on the price of the side taken: break-even, the market's no-vig %, the model's
+    %, and EV by each number, with a warning when your own number says the bet loses.
+    `other_odds` is None for a one-sided ladder. Output only; nothing is ever refused."""
+    parts = [f"break-even {1.0 / odds:.1%}"]
+    parts.append("no other side, so no no-vig market" if other_odds is None
+                 else f"market {market_probability(odds, other_odds):.1%}")
+    if model_prob is not None:
+        parts.append(f"model {model_prob:.1%}")
+    if your_prob is not None:
+        parts.append(f"your EV {expected_value(your_prob, odds):+.1%}")
+    if model_prob is not None:
+        parts.append(f"model EV {expected_value(model_prob, odds):+.1%}")
+    text = "price: " + ", ".join(parts)
+    if your_prob is not None and expected_value(your_prob, odds) < 0:
+        text += f"\nWARNING: by your own {your_prob:.0%} this bet has negative expected value."
+    return text
+
+
 def spread_to_probability(home_spread: float, sigma: float = DEFAULT_MARGIN_SIGMA) -> float:
     """Closing point spread -> P(home wins): final margin ~ Normal(-spread, sigma)."""
     return 0.5 * (1.0 + math.erf((-home_spread / sigma) / math.sqrt(2.0)))
@@ -197,7 +224,7 @@ def _coerce(df: pd.DataFrame) -> pd.DataFrame:
     for col in ("home_pts", "away_pts"):
         df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
     for col in ("away", "home", "user_pick", "model_feature_set", "tags", "note",
-                "odds_at", "result_source", "created_at", "graded_at"):
+                "odds_at", "result_source", "created_at", "graded_at", "bookmaker", "auto_tags"):
         # Explicit object dtype: pandas 3 infers a string dtype from a plain
         # list and turns every None back into NaN, which then prints as "nan".
         df[col] = pd.Series(
@@ -252,6 +279,7 @@ def log_prediction(
     injury_report: Optional[pd.DataFrame] = None,
     home_odds: Optional[float] = None,
     away_odds: Optional[float] = None,
+    bookmaker: Optional[str] = None,
     path: Path = LOG_PATH,
 ) -> dict:
     """Record a prediction. Re-logging an UNGRADED game updates it in place.
@@ -286,9 +314,9 @@ def log_prediction(
     if model_home_prob is None and injury_report is not None:
         from wnba.ml.predict import build_predictor, injury_scenarios
         from wnba.scraping.official_injuries import measure_play_rates
-        predictor = build_predictor(db)
+        predictor = build_predictor(db, game_date)
         s = injury_scenarios(db, predictor, home, away, injury_report, neutral,
-                             rates=measure_play_rates(db))
+                             rates=measure_play_rates(db), game_date=game_date)
         model_home_prob, model_feature_set = s["headline"], predictor.feature_set
         parts = []
         for side in ("home", "away"):
@@ -307,9 +335,10 @@ def log_prediction(
         model_feature_set = existing["model_feature_set"]
     if model_home_prob is None:
         from wnba.ml.predict import build_predictor, missing_share
-        predictor = build_predictor(db)
-        home_out = missing_share(db, home, home_out_players)[0] if home_out_players else 0.0
-        away_out = missing_share(db, away, away_out_players)[0] if away_out_players else 0.0
+        predictor = build_predictor(db, game_date)
+        quality = predictor.uses_quality
+        home_out = missing_share(db, home, home_out_players, game_date=game_date, quality=quality)[0] if home_out_players else 0.0
+        away_out = missing_share(db, away, away_out_players, game_date=game_date, quality=quality)[0] if away_out_players else 0.0
         model_home_prob = predictor.predict(
             home, away, neutral=neutral,
             home_out=home_out, away_out=away_out).home_win_probability
@@ -343,6 +372,7 @@ def log_prediction(
         "result_source": None,
         "created_at": existing["created_at"] if existing else _now(),
         "graded_at": None,
+        "bookmaker": bookmaker if bookmaker else (existing or {}).get("bookmaker"),
     }
     if i is None:
         df = pd.concat([df, _coerce(pd.DataFrame([row]))], ignore_index=True)
@@ -351,6 +381,142 @@ def log_prediction(
             df.at[i, k] = v
     write_log(df, path)
     return row
+
+
+# --------------------------------------------------------------------------
+# liked teams and automatic tags
+# --------------------------------------------------------------------------
+def load_liked(path: Path = LIKED_PATH) -> pd.DataFrame:
+    """The owner's list of teams they like, with dates. No file is the same as an empty list."""
+    path = Path(path)
+    if not path.exists():
+        return pd.DataFrame(columns=LIKED_COLUMNS)
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    missing = [c for c in LIKED_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"{path.name} is missing columns: {missing}")
+    for column in ("since", "until"):
+        for value in df[column]:
+            if value:
+                date.fromisoformat(value)               # a bad date raises here
+    return df[LIKED_COLUMNS].assign(until=df["until"].replace("", None))
+
+
+def _liked_on(liked: Optional[pd.DataFrame], team: str, day: str) -> Optional[str]:
+    """The reason `team` counts as liked on `day`, or None. Never before its `since`."""
+    if liked is None or liked.empty:
+        return None
+    rows = liked[(liked["team"] == team) & (liked["since"] <= day)
+                 & (liked["until"].isna() | (liked["until"].fillna("9999") >= day))]
+    return rows.iloc[0]["reason"] if len(rows) else None
+
+
+def classify_liked(done: pd.DataFrame, liked: pd.DataFrame) -> pd.DataFrame:
+    """Adds liked_class (for / against / both liked / no liked team) and liked_reason."""
+    classes, reasons = [], []
+    for r in done.itertuples(index=False):
+        home, away = _liked_on(liked, r.home, r.game_date), _liked_on(liked, r.away, r.game_date)
+        if home and away:
+            classes.append("both liked")
+            reasons.append(home)
+        elif not home and not away:
+            classes.append("no liked team")
+            reasons.append(None)
+        else:
+            team, reason = (r.home, home) if home else (r.away, away)
+            classes.append("for" if r.user_pick == team else "against")
+            reasons.append(reason)
+    return done.assign(liked_class=classes, liked_reason=reasons)
+
+
+def _liked_line(label: str, rows: pd.DataFrame) -> str:
+    you, model = _grade_frame(rows, "user"), _grade_frame(rows, "model")
+    b = betting_summary(rows, "user")
+    money = (f"   {b['units_every']:+.2f} units, +EV only {b['units_value']:+.2f} on {b['n_value']}" if b else "")
+    return f"  {label:14} n={len(rows):3d}   you {you.correct}/{you.n}   model {model.correct}/{model.n}{money}"
+
+
+def print_liked(done: pd.DataFrame, liked: pd.DataFrame) -> None:
+    if liked.empty:
+        print("\nYOUR LIKED TEAMS: none listed (data/teams_i_like.csv)")
+        return
+    picks = classify_liked(done[done["user_pick"].notna()], liked)
+    print("\nYOUR LIKED TEAMS (only games within each row's dates)")
+    for key, label in (("for", "picked for"), ("against", "picked against"), ("both liked", "both liked"),
+                       ("no liked team", "no liked team")):
+        rows = picks[picks["liked_class"] == key]
+        if not rows.empty:
+            print(_liked_line(label, rows))
+    for reason, rows in picks[picks["liked_reason"].notna()].groupby("liked_reason"):
+        print(_liked_line(str(reason)[:14], rows))
+
+
+WINS_NEEDED = {"first_round": 2, "semifinals": 3, "finals": 4}
+ROUNDS = ["first_round", "semifinals", "finals"]
+
+
+def _is_elimination(day: str, home: str, away: str, games: pd.DataFrame) -> bool:
+    """From the series state BEFORE the game: is one team a win from taking the series?"""
+    season = current_season(date.fromisoformat(day))
+    earlier = games[games["is_playoff"].astype(bool) & (games["date"] < day) & (games["season"] == season)]
+    meeting = earlier[(earlier["team"] == home) & (earlier["opp"] == away)]
+    if meeting.empty:                           # game 1 of a series, or not the playoffs
+        return False
+    other_series = earlier[(earlier["team"] == home) & (earlier["opp"] != away)]["opp"].nunique()
+    needed = WINS_NEEDED[ROUNDS[min(other_series, 2)]]
+    return max(int(meeting["won"].astype(bool).sum()), int((~meeting["won"].astype(bool)).sum())) == needed - 1
+
+
+def auto_tags(row: dict, games: pd.DataFrame, liked: Optional[pd.DataFrame]) -> str:
+    """Facts known before tip-off, comma-separated. `games`: team-games with columns date,
+    team, opp, won, is_playoff, season; only games before the row's date are used. Empty
+    without a pick, because the tags describe the pick."""
+    pick = row.get("user_pick")
+    if not isinstance(pick, str) or not pick:
+        return ""
+    day, home, away = row["game_date"], row["home"], row["away"]
+    tags = ["home-pick" if pick == home else "away-pick"]
+    home_odds, away_odds = row.get("home_odds"), row.get("away_odds")
+    if home_odds not in (None, "") and away_odds not in (None, "") and not pd.isna(home_odds) and not pd.isna(away_odds):
+        mine, other = (float(home_odds), float(away_odds)) if pick == home else (float(away_odds), float(home_odds))
+        tags.append("favourite" if mine < other else "underdog")
+    if _is_elimination(day, home, away, games):
+        tags.append("elimination")
+    yesterday = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    played = games.loc[games["date"] == yesterday, "team"]
+    if pick in set(played):
+        tags.append("back-to-back")
+    other_team = away if pick == home else home
+    if _liked_on(liked, pick, day):
+        tags.append("liked-team")
+    if _liked_on(liked, other_team, day):
+        tags.append("against-liked-team")
+    return ",".join(tags)
+
+
+def team_games_for_tags(db: Session) -> pd.DataFrame:
+    return pd.read_sql("""SELECT to_char(g.date,'YYYY-MM-DD') date, t.abbreviation team, o.abbreviation opp,
+                                 g.won, g.is_playoff, g.season
+                          FROM game_logs g JOIN teams t ON t.id = g.team_id JOIN teams o ON o.id = g.opponent_id""", db.bind)
+
+
+def backfill_auto_tags(path: Path = LOG_PATH, games: Optional[pd.DataFrame] = None,
+                       liked: Optional[pd.DataFrame] = None) -> bool:
+    """Write the auto_tags column for every row. Backfilling is not hindsight: these are facts
+    known before tip-off. Run it again after changing the liked list. No other column moves."""
+    return add_column(path, "auto_tags", lambda r: auto_tags(r, games, liked), replace=True)
+
+
+def bookmaker_for(game_date: str, has_odds: bool) -> str:
+    """The backfill label of a row logged before the bookmaker column existed."""
+    if not has_odds or game_date > LAST_UNLABELLED_DATE:
+        return ""
+    return BOOKMAKER_BY_DATE.get(game_date, "vbet")
+
+
+def backfill_bookmaker(path: Path = LOG_PATH) -> bool:
+    """Add the bookmaker column by date, leaving every other byte of the log alone."""
+    return add_column(path, "bookmaker", lambda r: bookmaker_for(r["game_date"], bool(r["home_odds"])))
 
 
 def record_result(home: str, away: str, game_date: date,
@@ -568,6 +734,54 @@ def grade_pending(db: Session, path: Path = LOG_PATH) -> tuple[int, int]:
     return graded, len(pending) - graded
 
 
+ESPN_API = "https://site.api.espn.com/apis/site/v2/sports/basketball/wnba"
+
+
+def _espn_board(day: str) -> dict:
+    import requests
+    r = requests.get(f"{ESPN_API}/scoreboard", params={"dates": day.replace("-", "")}, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+
+def final_scores(board: dict) -> Dict[tuple, tuple]:
+    """{(home, away): (home points, away points)} for the games ESPN marks as completed."""
+    from wnba.scraping.player_logs import ABBR_ALIASES
+    out = {}
+    for event in board.get("events", []):
+        comp = event["competitions"][0]
+        if not comp["status"]["type"]["completed"]:
+            continue
+        side = {c["homeAway"]: c for c in comp["competitors"]}
+        code = lambda c: ABBR_ALIASES.get(c["team"]["abbreviation"], c["team"]["abbreviation"])
+        out[(code(side["home"]), code(side["away"]))] = (int(side["home"]["score"]), int(side["away"]["score"]))
+    return out
+
+
+def grade_espn(path: Path = LOG_PATH, fetch=_espn_board) -> tuple[int, int]:
+    """Grade pending rows from ESPN's final scores, for when game_logs lags. Only games ESPN
+    marks as completed; graded rows are never touched. Returns (graded now, still pending).
+    The `report` check against game_logs still runs once game_logs catches up."""
+    df = read_log(path)
+    pending = df.index[df["home_won"].isna()]
+    graded = 0
+    for day in sorted(set(df.loc[pending, "game_date"])):
+        scores = final_scores(fetch(day))
+        for i in pending[df.loc[pending, "game_date"] == day]:
+            key = (df.at[i, "home"], df.at[i, "away"])
+            if key not in scores:
+                continue
+            home_pts, away_pts = scores[key]
+            df.at[i, "home_pts"], df.at[i, "away_pts"] = home_pts, away_pts
+            df.at[i, "home_won"] = home_pts > away_pts
+            df.at[i, "result_source"] = "espn"
+            df.at[i, "graded_at"] = _now()
+            graded += 1
+    if graded:
+        write_log(df, path)
+    return graded, len(pending) - graded
+
+
 def scraped_conflicts(db: Session, df: pd.DataFrame) -> pd.DataFrame:
     """Graded rows whose recorded score disagrees with game_logs."""
     done = df[df["home_won"].notna()]
@@ -664,7 +878,7 @@ def print_calibration(done: pd.DataFrame) -> None:
 
 
 def report(db: Optional[Session] = None, clean_only: bool = False,
-           path: Path = LOG_PATH) -> None:
+           path: Path = LOG_PATH, liked_path: Path = LIKED_PATH) -> None:
     df = load_log(path)
     if df.empty:
         print(f"prediction log is empty ({path}) -- start with: "
@@ -729,6 +943,17 @@ def report(db: Optional[Session] = None, clean_only: bool = False,
             y, m = _grade_frame(sub, "user"), _grade_frame(sub, "model")
             print(f"  {tag:18} n={len(sub):3d}   you {y.correct}/{y.n}   "
                   f"model {m.correct}/{m.n}")
+
+    automatic = done[done["auto_tags"].notna() & (done["auto_tags"] != "")].copy()
+    if not automatic.empty:
+        automatic["tag"] = automatic["auto_tags"].str.split(",")
+        automatic = automatic.explode("tag")
+        print("\nBY AUTOMATIC TAG (facts known before tip-off; your picks vs the model)")
+        for tag, sub_rows in automatic.groupby("tag"):
+            y, m = _grade_frame(sub_rows, "user"), _grade_frame(sub_rows, "model")
+            print(f"  {tag:18} n={len(sub_rows):3d}   you {y.correct}/{y.n}   model {m.correct}/{m.n}")
+
+    print_liked(done, load_liked(liked_path))
 
     if db is not None:
         conflicts = scraped_conflicts(db, df)
@@ -795,6 +1020,7 @@ def main() -> None:
     p_log.add_argument("--away-out", help='missing away players, e.g. "Azzi Fudd,Alanna Smith"')
     p_log.add_argument("--home-odds", type=float, help="decimal odds on the home team, e.g. 2.00")
     p_log.add_argument("--away-odds", type=float, help="decimal odds on the away team, e.g. 1.75")
+    p_log.add_argument("--bookmaker", help="whose odds these are, e.g. ggbet")
     p_log.add_argument("--auto-injuries", action="store_true",
                        help="use the latest injury report (official PDF, ESPN fallback)")
 
@@ -819,7 +1045,9 @@ def main() -> None:
     p_am.add_argument("--confidence", type=float, required=True)
     p_am.add_argument("--tags")
 
-    sub.add_parser("grade", help="fill in results from game_logs")
+    p_gr = sub.add_parser("grade", help="fill in results from game_logs")
+    p_gr.add_argument("--espn", action="store_true",
+                      help="then grade what is still pending from ESPN's final scores")
     p_rep = sub.add_parser("report", help="model vs you")
     p_rep.add_argument("--clean-only", action="store_true",
                        help="exclude predictions logged after the game")
@@ -852,6 +1080,8 @@ def main() -> None:
     db = SessionLocal()
     try:
         if args.cmd == "log":
+            from wnba.doctor import warn_if_stale
+            warn_if_stale()
             row = log_prediction(
                 db, args.home.upper(), args.away.upper(), args.date,
                 neutral=args.neutral,
@@ -860,14 +1090,22 @@ def main() -> None:
                 home_out_players=args.home_out.split(",") if args.home_out else None,
                 away_out_players=args.away_out.split(",") if args.away_out else None,
                 injury_report=_live_report(db, args.date) if args.auto_injuries else None,
-                home_odds=args.home_odds, away_odds=args.away_odds)
+                home_odds=args.home_odds, away_odds=args.away_odds, bookmaker=args.bookmaker)
+            backfill_auto_tags(LOG_PATH, team_games_for_tags(db), load_liked())
             p = row["model_home_prob"]
             pick = row["home"] if p >= 0.5 else row["away"]
             logger.info("logged %s@%s %s: model %s %.1f%%%s", row["away"], row["home"], row["game_date"],
                         pick, 100 * max(p, 1 - p),
                         " [backfilled: logged after game day]" if row["backfilled"] else "")
+            if args.home_odds is not None:
+                back_home = (args.pick.upper() == row["home"]) if args.pick else p >= 0.5
+                odds, other = ((args.home_odds, args.away_odds) if back_home else (args.away_odds, args.home_odds))
+                print(price_check(args.confidence, odds, other, p if back_home else 1 - p))
         elif args.cmd == "grade":
             graded, pending = grade_pending(db)
+            if args.espn:
+                from_espn, pending = grade_espn()
+                graded += from_espn
             ml = attach_espn_closing()
             closing = attach_closing_lines()
             logger.info("graded %d, still pending %d; closing moneylines from ESPN %d, "
