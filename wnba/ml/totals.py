@@ -36,6 +36,7 @@ import argparse
 import logging
 import math
 from dataclasses import dataclass
+from datetime import date
 from typing import Optional
 
 import numpy as np
@@ -71,9 +72,26 @@ def league_environment(logs: pd.DataFrame,
     }).reset_index()
 
 
-def build_team_games(db) -> pd.DataFrame:
-    """One row per team per game with everything needed to predict its points."""
+def trailing_league_environment(logs: pd.DataFrame, window: int = LEAGUE_WINDOW_DAYS) -> dict:
+    """lg_pace and lg_rtg for the next game date after `logs`: the value
+    league_environment gives a date, computed before that date has any rows."""
+    daily = logs.groupby("date").agg(poss=("possessions", "sum"), pts=("pts", "sum"),
+                                     n=("pts", "size")).sort_index().tail(window)
+    if len(daily) < 5:                         # as league_environment's min_periods
+        return {"lg_pace": float("nan"), "lg_rtg": float("nan")}
+    return {"lg_pace": float(daily["poss"].sum() / daily["n"].sum()),
+            "lg_rtg": float(100.0 * daily["pts"].sum() / daily["poss"].sum())}
+
+
+def load_logs(db, as_of: Optional[date] = None) -> pd.DataFrame:
+    """Team game logs; with `as_of`, only games strictly before that date."""
     logs = features.load_game_logs(db)
+    return logs if as_of is None else logs[logs["date"] < pd.Timestamp(as_of)].reset_index(drop=True)
+
+
+def build_team_games(db, as_of: Optional[date] = None) -> pd.DataFrame:
+    """One row per team per game with everything needed to predict its points."""
+    logs = load_logs(db, as_of)
     logs = features.add_efficiency_metrics(logs)
     logs = features.add_rolling_features(logs)
     logs = logs.merge(league_environment(logs), on="date", how="left")
@@ -214,14 +232,16 @@ def backtest(season: int | None = None) -> None:
 # --------------------------------------------------------------------------
 # prediction for an upcoming game
 # --------------------------------------------------------------------------
-def predict_game(home: str, away: str, line: Optional[float] = None) -> dict:
-    """Points for each team and P(over) for a matchup, using current form."""
+def predict_game(home: str, away: str, line: Optional[float] = None,
+                 as_of: Optional[date] = None) -> dict:
+    """Points for each team and P(over) for a matchup, using current form, or
+    the form before `as_of` when replaying a past game."""
     db = SessionLocal()
     try:
-        df = build_team_games(db)
+        df = build_team_games(db, as_of)
         teams = pd.read_sql("SELECT id, abbreviation FROM teams", db.bind)
         logs = features.add_rolling_features(
-            features.add_efficiency_metrics(features.load_game_logs(db)))
+            features.add_efficiency_metrics(load_logs(db, as_of)))
     finally:
         db.close()
     model = fit(df)
@@ -233,11 +253,10 @@ def predict_game(home: str, away: str, line: Optional[float] = None) -> dict:
         tail = g.tail(features.LONG_WINDOW)
         form[tid] = {"off": tail["off_rtg"].mean(), "def": tail["def_rtg"].mean(),
                      "pace": tail["pace"].mean()}
-    # NOTE: a plain 60-day window, not league_environment()'s trailing 25 game
-    # days used in training -- audit 1.8, to align after the season.
-    recent = logs[logs["date"] > logs["date"].max() - pd.Timedelta(days=60)]
-    lg_pace = recent["possessions"].mean()
-    lg_rtg = 100.0 * recent["pts"].sum() / recent["possessions"].sum()
+    # The same trailing game days as training. The window runs across seasons in
+    # both, so a new season opens on last season's final value and fades into its own.
+    env = trailing_league_environment(logs)
+    lg_pace, lg_rtg = env["lg_pace"], env["lg_rtg"]
 
     def structural(team, opp):
         t, o = form[ids[team]], form[ids[opp]]
@@ -248,7 +267,9 @@ def predict_game(home: str, away: str, line: Optional[float] = None) -> dict:
     pa = float(model.team_points(np.array([structural(away, home)]), np.array([0.0]), lg_pts)[0])
     out = {"home": home, "away": away, "home_pts": ph, "away_pts": pa,
            "total": ph + pa, "sigma": model.sigma_game,
-           "league_pace": lg_pace, "league_rtg": lg_rtg}
+           "league_pace": lg_pace, "league_rtg": lg_rtg,
+           # what the props model's defence factor uses, as in its training rows
+           "home_def_rtg": form[ids[home]]["def"], "away_def_rtg": form[ids[away]]["def"]}
     if line is not None:
         out["line"] = line
         out["p_over"] = p_over(ph + pa, line, model.sigma_game)

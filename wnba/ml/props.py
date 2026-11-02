@@ -2,9 +2,9 @@
 
     projection = expected minutes x per-minute rate x game adjustment
 
-Expected minutes. Exponentially weighted average of the player's recent
-appearances, then scaled so that the players AVAILABLE for the game fill the
-team's ~200 minutes. When a starter sits, her minutes are shared out in
+Expected minutes. From the team's rotation (rotation.rotation_minutes), the one
+definition for training rows and live projections, then scaled so that the
+players AVAILABLE for the game fill the team's ~200 minutes. When a starter sits, her minutes are shared out in
 proportion to everyone else's role -- the injury effect that props books can
 be slow to price. In the backtest "available" means "actually played", i.e.
 it assumes the pre-game injury report was known, which the official report
@@ -30,6 +30,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 from dataclasses import dataclass
 from datetime import date
@@ -41,9 +42,11 @@ from scipy.stats import nbinom, poisson
 from sklearn.linear_model import LinearRegression
 
 from wnba.db import SessionLocal
-from wnba.ml import totals
+from wnba.ml import names, rotation, totals
 from wnba.dates import us_today
 from wnba.dates import current_season
+
+logger = logging.getLogger(__name__)
 
 STATS = {"pts": "points", "reb": "rebounds", "ast": "assists", "fg3m": "threes",
          "pra": "pts+reb+ast"}
@@ -56,13 +59,16 @@ MIN_APPEARANCES = 3
 # --------------------------------------------------------------------------
 # data
 # --------------------------------------------------------------------------
-def load_player_games(db) -> pd.DataFrame:
+def load_player_games(db, as_of: Optional[date] = None) -> pd.DataFrame:
+    """Player box scores; with `as_of`, only games strictly before that date."""
     df = pd.read_sql("""
         SELECT date, season, season_type, team_id, opponent_id, athlete_id,
                athlete_name, minutes, pts, reb, ast, fg3m
         FROM player_game_logs
         WHERE minutes > 0""", db.bind)
     df["date"] = pd.to_datetime(df["date"])
+    if as_of is not None:
+        df = df[df["date"] < pd.Timestamp(as_of)].copy()
     for c in ["minutes", "pts", "reb", "ast", "fg3m"]:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
     # modelled as its own stat so its spread (the three move together) is fitted
@@ -103,11 +109,17 @@ def add_minutes_share(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def defence_factor(opp_def_rtg: pd.Series, lg_rtg) -> pd.Series:
+    """How much easier than the league the opponent's defence is to score on, for
+    training rows and live projections alike. No opponent data: 1.0, neutral."""
+    return (opp_def_rtg / lg_rtg).fillna(1.0)
+
+
 def add_game_context(df: pd.DataFrame, team_games: pd.DataFrame) -> pd.DataFrame:
     ctx = team_games[["date", "team_id", "exp_poss", "lg_pace", "opp_r_def_rtg", "lg_rtg"]]
     df = df.merge(ctx, on=["date", "team_id"], how="left")
     df["pace_factor"] = (df["exp_poss"] / df["lg_pace"]).fillna(1.0)
-    df["def_factor"] = (df["opp_r_def_rtg"] / df["lg_rtg"]).fillna(1.0)
+    df["def_factor"] = defence_factor(df["opp_r_def_rtg"], df["lg_rtg"])
     return df
 
 
@@ -120,12 +132,16 @@ def raw_projections(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def build_dataset(db) -> pd.DataFrame:
-    team_games = totals.build_team_games(db)
-    df = load_player_games(db)
+def build_dataset(db, as_of: Optional[date] = None) -> pd.DataFrame:
+    team_games = totals.build_team_games(db, as_of)
+    df = load_player_games(db, as_of)
     df = add_player_form(df)
-    df = df[df["n_prior"] >= MIN_APPEARANCES]
+    df["exp_min_ewm"] = df["exp_min_raw"]         # the plain average, for the backtest's baseline
+    df["exp_min_raw"] = rotation.training_minutes(df).fillna(df["exp_min_ewm"])
+    # Scale among everyone who played, newcomers too, then drop thin histories:
+    # the filter must only remove rows, not hand their minutes to the others.
     df = add_minutes_share(df)
+    df = df[df["n_prior"] >= MIN_APPEARANCES]
     df = add_game_context(df, team_games)
     return raw_projections(df).dropna(subset=[f"raw_ewm_{s}" for s in STATS]).reset_index(drop=True)
 
@@ -181,7 +197,7 @@ def backtest(season: int | None = None) -> None:
     for stat, name in STATS.items():
         m = models[stat]
         test[f"pred_{stat}"] = m.mean(test)
-        season_avg = test[f"rate_season_{stat}"] * test["exp_min_raw"]
+        season_avg = test[f"rate_season_{stat}"] * test["exp_min_ewm"]
         err = test[f"pred_{stat}"] - test[stat]
         print(f"{name:8} {err.abs().mean():10.2f} "
               f"{(test[f'base_last10_{stat}'] - test[stat]).abs().mean():12.2f} "
@@ -210,26 +226,43 @@ def backtest(season: int | None = None) -> None:
 # --------------------------------------------------------------------------
 # projections for an upcoming game
 # --------------------------------------------------------------------------
+def report_statuses(listed: pd.DataFrame, roster, team: str) -> Dict[str, str]:
+    """{roster name: status} for one team's report rows. A name that matches nobody
+    or more than one player is not applied, and a warning names it."""
+    statuses = {}
+    for r in listed.itertuples(index=False):
+        found = names.find_player(r.player, roster)
+        if len(found) == 1:
+            statuses[found[0]] = r.status
+        else:
+            logger.warning("%s: injury report name %r matched %s; not applied",
+                           team, r.player, found or "nobody this season")
+    return statuses
+
+
 def project_game(home: str, away: str, game_date: Optional[date] = None,
                  report: Optional[pd.DataFrame] = None,
                  rates: Optional[dict] = None,
-                 playoff: Optional[bool] = None) -> pd.DataFrame:
+                 playoff: Optional[bool] = None,
+                 as_of: Optional[date] = None) -> pd.DataFrame:
     """Projected stats for both rosters, with injury-report availability.
 
     `report` (columns team, player, status) removes Out players and weights
     Questionable/Probable ones by how often that status actually played.
     `playoff` switches on the playoff rotation (wnba.ml.rotation); by default
-    it is on once postseason games of the current season are in the data.
+    rotation.is_postseason decides from the game date.
+    `as_of` limits every input (training, form, rotation, totals) to games
+    strictly before that date, for replaying past games (wnba.ml.props_replay).
+    The default uses all data, which is what live use wants.
     """
-    from wnba.ml import rotation
     from wnba.scraping.official_injuries import DEFAULT_PLAY_RATES
     rates = rates or DEFAULT_PLAY_RATES
     db = SessionLocal()
     try:
-        df = build_dataset(db)
-        full = add_player_form(load_player_games(db))
+        df = build_dataset(db, as_of)
+        full = add_player_form(load_player_games(db, as_of))
         teams = pd.read_sql("SELECT id, abbreviation FROM teams", db.bind)
-        game = totals.predict_game(home, away)
+        game = totals.predict_game(home, away, as_of=as_of)
     finally:
         db.close()
     models = fit(df)
@@ -265,9 +298,11 @@ def project_game(home: str, away: str, game_date: Optional[date] = None,
         p_play = np.ones(len(latest))
         if report is not None and len(report):
             listed = report[report["team"] == team]
-            status = dict(zip(listed["player"].str.lower(), listed["status"]))
-            p_play = np.array([rates.get(status.get(n.lower(), ""), 1.0)
-                               if n.lower() in status else 1.0 for n in latest["athlete_name"]])
+            # everyone who has played for the team this season, not just the rotation,
+            # so a listed bench player is matched rather than reported as unknown
+            status = report_statuses(listed, team_logs["athlete_name"].dropna().unique(), team)
+            p_play = np.array([rates.get(status[n], 1.0) if n in status else 1.0
+                               for n in latest["athlete_name"]])
         latest["p_play"] = p_play
         # Scale so EXPECTED minutes (appearance x injury availability x
         # minutes-if-playing) fill the game; props are settled only if the
@@ -278,9 +313,9 @@ def project_game(home: str, away: str, game_date: Optional[date] = None,
 
         lg_pace, lg_rtg = game["league_pace"], game["league_rtg"]
         exp_poss = (game["home_pts"] + game["away_pts"]) / 2 / (lg_rtg / 100.0)
-        opp_def_factor = (game["home_pts"] if not is_home else game["away_pts"]) / (exp_poss * lg_rtg / 100.0)
+        opp_def_rtg = game["away_def_rtg"] if is_home else game["home_def_rtg"]
         latest["pace_factor"] = exp_poss / lg_pace
-        latest["def_factor"] = opp_def_factor
+        latest["def_factor"] = defence_factor(pd.Series(opp_def_rtg, index=latest.index), lg_rtg)
         latest = raw_projections(latest)
         latest["team"], latest["opp"] = team, opp
         for stat in STATS:
@@ -308,6 +343,8 @@ def main() -> None:
     if not (args.home and args.away):
         parser.error("give --backtest, or --home and --away")
 
+    from wnba.doctor import warn_if_stale
+    warn_if_stale()
     report = rates = None
     if args.auto_injuries:
         from wnba.scraping.official_injuries import combined_report, measure_play_rates
