@@ -111,31 +111,3 @@ class PlayerGameLog(Base):
         Index("ix_player_team_date", "team_id", "date"),
         Index("ix_player_athlete", "athlete_id"),
     )
-
-
-class Odds(Base):
-    """Closing market line for a game. Populated from CSV via `wnba.scraping.external --odds`.
-
-    Used as an evaluation benchmark only -- never as a model feature (a model
-    fed the closing line learns to copy it).
-    """
-    __tablename__ = "odds"
-
-    id = Column(Integer, primary_key=True, index=True)
-    date = Column(Date, nullable=False)
-    home_team_id = Column(Integer, ForeignKey("teams.id"), nullable=False)
-    away_team_id = Column(Integer, ForeignKey("teams.id"), nullable=False)
-
-    home_moneyline = Column(Integer, nullable=True)   # American odds, e.g. -150
-    away_moneyline = Column(Integer, nullable=True)
-    spread = Column(Float, nullable=True)             # home spread, e.g. -4.5
-    total = Column(Float, nullable=True)
-    book = Column(String, nullable=True)
-
-    home_team = relationship("Team", foreign_keys=[home_team_id])
-    away_team = relationship("Team", foreign_keys=[away_team_id])
-
-    __table_args__ = (
-        UniqueConstraint("date", "home_team_id", "away_team_id", name="uq_odds"),
-        Index("ix_odds_date", "date"),
-    )

@@ -48,9 +48,7 @@ createdb wnba               # the project's own database
 copy .env.example .env      # then set your Postgres password / WNBA_DB_URL
 ```
 
-`.env` is gitignored. The tables are defined in `wnba/models.py`;
-`data/samples/odds.example.csv` shows the odds CSV that
-`wnba.scraping.external` reads.
+`.env` is gitignored. The tables are defined in `wnba/models.py`.
 
 **3. Create the tables**
 
