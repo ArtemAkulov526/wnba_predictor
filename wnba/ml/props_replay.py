@@ -43,7 +43,7 @@ from wnba.scraping import official_injuries as oi
 logger = logging.getLogger(__name__)
 
 REPORT_MODES = ("archive", "none", "logged")
-# Props logged before this date were stored at full strength (AUDIT 2.4 correction).
+# Props logged before this date were stored at full strength.
 FULL_STRENGTH_BEFORE = date(2026, 10, 7)
 REQUIRED_COLUMNS = ["game_date", "home", "away", "team", "player", "stat", "line", "over_odds",
                     "under_odds", "odds_at", "model_mean", "model_p_over", "actual", "result"]

@@ -6,7 +6,7 @@ __pycache__/
 models/
 .pytest_cache/
 
-# private: tests and working notes (docs/OFFSEASON_* are left out on purpose; stage by explicit path)
+# private: tests and working notes
 tests/
 CLAUDE.md
 CHANGELOG.md
