@@ -18,6 +18,7 @@ python -m wnba.ml.tracking log --home PHO --away DAL --auto-injuries \
 python -m wnba.ml.tracking closing --home PHO --away DAL --date 2026-09-21 --home-odds 2.90 --away-odds 1.38
 python -m wnba.ml.tracking result --home PHO --away DAL --date 2026-09-21 --home-pts 90 --away-pts 85
 python -m wnba.ml.tracking grade                                # results from scraped box scores
+python -m wnba.ml.tracking grade --espn                         # then from ESPN, when box scores lag
 python -m wnba.ml.tracking report                               # model vs you vs market
 python -m wnba.ml.tracking amend --home PHO --away DAL --date 2026-09-21 --confidence 0.55   # backfilled rows only
 ```
@@ -39,6 +40,7 @@ python -m wnba.ml.props_log rank        # pending props by model expected value
 python -m wnba.ml.props_log grade       # results from player box scores (per game)
 python -m wnba.ml.props_log grade --espn   # straight from ESPN, before player_game_logs catches up
 python -m wnba.ml.props_log report
+python -m wnba.ml.props_log card --player "Naz Hillmon" --stat reb --line 3.5 --date 2026-10-26 --opponent GSV
 
 python -m wnba.ml.props --home NYL --away ATL --auto-injuries   # projections for one game
 python -m wnba.ml.props --backtest
@@ -81,23 +83,53 @@ python -m wnba.ml.train                            # walk-forward evaluation + m
 python -m wnba.ml.market                           # model vs closing spread
 python -m wnba.ml.market --moneyline               # model vs DraftKings closing moneylines
 python -m wnba.ml.totals --backtest                # totals model vs closing totals
+python -m wnba.ml.props_replay --out data/replay_x.csv                  # props model on every logged prop, as of its date
+python -m wnba.ml.props_replay --out data/replay_x.csv --report logged  # does the replay reproduce the logged numbers?
+python scripts/diagnose.py                         # winner errors by Elo gap, game number, month, playoffs
 ```
+
+`props_replay` uses only box scores from before each game and the injury report
+as archived before the pick. It writes its own CSV and never changes the log.
+`--report archive` (the default) is the mode for judging a change to the model.
+
+**Other tools**
+
+```bash
+python -m wnba.doctor                                 # is the data fresh? other commands print this too
+python -m wnba.scraping.multi_lines data/lines.txt --home GSV --away ATL --date 2026-10-26 --log --bookmaker x
+python -m wnba.ml.bets add --date 2026-10-26 --bookmaker x --kind single --stake 10 --odds 1.79 --game GSV,ATL,GSV,1.79
+python -m wnba.ml.bets settle                         # real bets, from the graded logs
+python -m wnba.ml.bets report
+python -m wnba.ml.series_log report                   # series and title picks, kept apart from the other totals
+python -m wnba.ml.line_movement --season 2026 --games # open to close, and the when-to-bet study
+```
+
+`multi_lines` reads books that offer several lines per player, from
+`wnba/scraping/ggbet_collect.js`, and logs each player-stat's main line. A name is left out with a
+warning if it matches no one, or if its closest match in the last two seasons isn't in this game; add
+spellings it can't reach to `saved_lines.ALIASES`. `tracking log` and
+`props_log add` print a price check, with a warning when your own number says the bet loses.
+List teams you like in `data/teams_i_like.csv` (`team,reason,since,until`) for a section in
+`tracking report`. Both logs have a `bookmaker` column (`--bookmaker`).
 
 ---
 
 ## Current performance
 
-Walk-forward over 2022–2026 (1,398 games, retrained 2026-10-01 with the full
-regular season and the first playoff games): to score a season the model only
-ever sees the seasons before it.
+Walk-forward over 2022–2026 (1,415 games, retrained 2026-11-01 through the 2026
+Finals): to score a season the model only ever sees the seasons before it. Every
+row below uses the same games.
 
 | Model | Accuracy | Log loss | Brier | ROC-AUC |
 |---|---|---|---|---|
-| Always pick the home team | 0.547 | 0.6890 | 0.2479 | 0.500 |
-| Elo + home court only | 0.664 | 0.6134 | 0.2122 | 0.726 |
-| All box-score features | 0.673 | 0.6099 | 0.2109 | 0.726 |
-| Lean (5 features) | 0.677 | 0.6069 | 0.2096 | 0.728 |
-| **Lean + availability** | **0.677** | **0.6024** | **0.2077** | **0.734** |
+| Elo + home court only | 0.678 | 0.6057 | 0.2087 | 0.730 |
+| All box-score features | 0.671 | 0.6091 | 0.2105 | 0.726 |
+| Lean (5 features) | 0.679 | 0.6049 | 0.2086 | 0.731 |
+| Lean + availability | 0.676 | 0.6013 | 0.2073 | 0.734 |
+| **Lean + quality-weighted availability** | **0.676** | **0.5997** | **0.2068** | **0.735** |
+
+The feature set, C and the season pull in Elo were chosen with these same seasons, so these
+numbers flatter the model a little.
 
 **Log loss is the headline number, not accuracy.** A well-calibrated 60% model
 is useful for betting; an overconfident 65% model is not. Calibration gaps are
@@ -113,8 +145,8 @@ availability**, which helps most in evenly matched games (2026-09-20 run):
 | Moderate (80–200) | 578 | 0.6025 | 0.6043 | +0.0019 |
 | Mismatch (200+) | 209 | 0.4747 | 0.4615 | **−0.0131** |
 
-Against the market (2026 closing spreads) the model does **not** win: log loss
-0.598 vs 0.582. Neither the totals model nor the props model has shown an
+Against the market (2026 closing moneylines) the model does **not** win: log loss
+0.594 vs 0.581. Neither the totals model nor the props model has shown an
 edge over closing lines yet.
 
 ---
@@ -174,7 +206,7 @@ differences and negate when the teams swap.
 
 projection = expected minutes × per-minute rate × pace/defence adjustment
 
-- **Minutes** (`rotation.py`): averaged over games a player actually played,
+- **Minutes** (`rotation.py`, the same definition in training and live): averaged over games a player actually played,
   weighted by how often she appears; scaled so the available players fill 200
   team minutes. In the playoffs, the top 5 get more minutes, the 6th the same
   and the bench less
