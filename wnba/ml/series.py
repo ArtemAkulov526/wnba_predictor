@@ -150,7 +150,7 @@ def model_game_prob(auto_injuries: bool = False, game_date: Optional[date] = Non
     from wnba.ml import predict
 
     db = SessionLocal()
-    predictor = predict.build_predictor(db)
+    predictor = predict.build_predictor(db, game_date)
     report = rates = None
     if auto_injuries:
         from wnba.scraping.official_injuries import combined_report, measure_play_rates
@@ -159,8 +159,10 @@ def model_game_prob(auto_injuries: bool = False, game_date: Optional[date] = Non
     @lru_cache(maxsize=None)
     def prob(high: str, low: str) -> Tuple[float, float]:
         if report is not None:
-            at_home = predict.injury_scenarios(db, predictor, high, low, report, rates=rates)["headline"]
-            away = 1 - predict.injury_scenarios(db, predictor, low, high, report, rates=rates)["headline"]
+            at_home = predict.injury_scenarios(db, predictor, high, low, report, rates=rates,
+                                               game_date=game_date)["headline"]
+            away = 1 - predict.injury_scenarios(db, predictor, low, high, report, rates=rates,
+                                                game_date=game_date)["headline"]
         else:
             at_home = predictor.predict(high, low).home_win_probability
             away = 1 - predictor.predict(low, high).home_win_probability

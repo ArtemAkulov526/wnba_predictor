@@ -106,7 +106,6 @@ def walk_forward(
             "game_key": test["game_key"].to_numpy(),
             "target": test["target"].to_numpy(),
             "prob": prob,
-            "market_home_prob": test.get("market_home_prob", pd.Series(np.nan, index=test.index)).to_numpy(),
         }))
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
 
@@ -123,6 +122,25 @@ def tune_c(games: pd.DataFrame, feature_cols: List[str],
         if best is None or s.log_loss < best.log_loss:
             best_c, best = c, s
     return best_c, best
+
+
+def common_games(games: pd.DataFrame, candidates: List[str]) -> pd.DataFrame:
+    """The games every candidate can score: no missing value in any of their columns."""
+    union = sorted({c for name in candidates for c in features.FEATURE_SETS[name]})
+    return games.dropna(subset=union).reset_index(drop=True)
+
+
+def compare_feature_sets(games: pd.DataFrame, candidates: List[str],
+                         test_seasons: List[int]) -> Dict[str, dict]:
+    """Tune and score each candidate on one game set, so the scores can be compared."""
+    common = common_games(games, candidates)
+    results: Dict[str, dict] = {}
+    for name in candidates:
+        cols = list(features.FEATURE_SETS[name])
+        c, s = tune_c(common, cols, test_seasons)
+        if s is not None:
+            results[name] = {"C": c, "scores": asdict(s), "features": cols}
+    return results
 
 
 # --------------------------------------------------------------------------
@@ -158,32 +176,6 @@ def calibration_table(preds: pd.DataFrame, bins: int = 10) -> pd.DataFrame:
     return table
 
 
-def betting_evaluation(preds: pd.DataFrame, edge: float = 0.03) -> Optional[dict]:
-    """Flat-stake ROI against the closing line, when odds are loaded.
-
-    Only bets where the model disagrees with the market by more than `edge`.
-    Returns None when no odds are available.
-    """
-    df = preds.dropna(subset=["market_home_prob"])
-    if df.empty:
-        return None
-
-    bets, profit = 0, 0.0
-    for row in df.itertuples(index=False):
-        # Fair decimal price implied by the vig-free market probability.
-        for side, model_p, market_p, won in (
-            ("home", row.prob, row.market_home_prob, row.target == 1),
-            ("away", 1 - row.prob, 1 - row.market_home_prob, row.target == 0),
-        ):
-            if model_p - market_p <= edge or market_p <= 0:
-                continue
-            bets += 1
-            profit += (1.0 / market_p - 1.0) if won else -1.0
-    return {"bets": bets, "profit_units": round(profit, 2),
-            "roi": round(profit / bets, 4) if bets else None,
-            "note": "priced at the vig-free line, so real ROI is lower"}
-
-
 # --------------------------------------------------------------------------
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -204,8 +196,10 @@ def main() -> None:
         print("test seasons:", args.test_seasons)
         print("=" * 74)
 
-        # Baselines use the richest frame so the game set is identical.
+        # The richest frame, cut to the games every candidate can score, so
+        # baselines and feature sets are all measured on one game set.
         games_full, _ = features.build_dataset(db, "full")
+        games_full = common_games(games_full, candidates)
         seasons_present = sorted(games_full["season"].unique())
         test_seasons = [s for s in args.test_seasons if s in seasons_present]
         print(f"games usable: {len(games_full)}  seasons: {seasons_present}\n")
@@ -215,25 +209,23 @@ def main() -> None:
         print("  elo-only          ", baseline_elo(games_full, test_seasons))
         print()
 
-        print("FEATURE SETS")
-        results: Dict[str, dict] = {}
+        print("FEATURE SETS (the set and C are chosen on this same walk-forward, "
+              "so the winner's numbers flatter it a little)")
+        results = compare_feature_sets(games_full, candidates, test_seasons)
         for name in candidates:
-            games, cols = features.build_dataset(db, name)
-            c, s = tune_c(games, cols, test_seasons)
-            if s is None:
+            if name not in results:
                 print(f"  {name:14} insufficient data")
                 continue
-            results[name] = {"C": c, "scores": asdict(s), "features": cols}
-            print(f"  {name:14} C={c:<6} {s}")
+            print(f"  {name:14} C={results[name]['C']:<6} {Scores(**results[name]['scores'])}")
 
         best_name = min(results, key=lambda k: results[k]["scores"]["log_loss"])
         best = results[best_name]
         print(f"\nBEST: {best_name}  (C={best['C']}, "
               f"log loss {best['scores']['log_loss']:.4f})")
 
-        # Rebuild the winner, report detail, then fit on everything.
+        # Report the winner's detail on the common games, then fit on all its games.
         games, cols = features.build_dataset(db, best_name)
-        preds = walk_forward(games, cols, test_seasons, best["C"])
+        preds = walk_forward(games_full, cols, test_seasons, best["C"])
 
         print("\nPER-SEASON (out of sample)")
         for season in test_seasons:
@@ -247,10 +239,6 @@ def main() -> None:
             print(f"  {str(row.bucket):16} n={row.n:4d}  "
                   f"predicted={row.predicted:.3f}  actual={row.actual:.3f}  "
                   f"gap={row.gap:+.3f}")
-
-        bet = betting_evaluation(preds)
-        print("\nBETTING", bet if bet else
-              "no odds loaded -- see python -m wnba.scraping.external --odds")
 
         final = make_pipeline(best["C"])
         final.fit(games[cols], games["target"])

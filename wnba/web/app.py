@@ -210,7 +210,7 @@ def predict_game(
             for side, team, names in (("home", home_abbr, home_names),
                                       ("away", away_abbr, away_names)):
                 players = _names(names)
-                share, details = missing_share(db, team, players) if players else (0.0, [])
+                share, details = missing_share(db, team, players, quality=predictor.uses_quality) if players else (0.0, [])
                 outs[side] = share
                 missing += [{"team": team, "player": d.get("player", ""), "status": "out",
                              "share": d.get("share", 0.0)} for d in details]

@@ -14,17 +14,17 @@ Design rules, all of which the previous version broke:
 """
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from datetime import date
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from sqlalchemy.orm import Session
 
+from wnba.dates import current_season, us_today
 from wnba.ml import elo
 
-# The 2020 season was played entirely at IMG Academy with no crowds, so no
-# team actually had home court even though the schedule labels one.
-NEUTRAL_SEASONS = {2020}
+NEUTRAL_SEASONS = elo.NEUTRAL_SEASONS
 
 LONG_WINDOW = 20    # stable measure of team quality
 SHORT_WINDOW = 5    # recent form
@@ -51,18 +51,6 @@ def load_game_logs(db: Session) -> pd.DataFrame:
 
 def load_teams(db: Session) -> pd.DataFrame:
     return pd.read_sql("SELECT id, name, abbreviation FROM teams", db.bind)
-
-
-def load_odds(db: Session) -> pd.DataFrame:
-    try:
-        df = pd.read_sql(
-            "SELECT date, home_team_id, away_team_id, home_moneyline, "
-            "away_moneyline, spread, total FROM odds", db.bind)
-    except Exception:
-        return pd.DataFrame()
-    if not df.empty:
-        df["date"] = pd.to_datetime(df["date"])
-    return df
 
 
 # --------------------------------------------------------------------------
@@ -211,16 +199,30 @@ AVAILABILITY_WINDOW = 10   # games of recent usage used to weight an absence
 
 
 def load_player_logs(db: Session) -> pd.DataFrame:
-    try:
-        df = pd.read_sql(
-            "SELECT team_id, date, athlete_id, minutes FROM player_game_logs",
-            db.bind)
-    except Exception:
-        return pd.DataFrame(columns=["team_id", "date", "athlete_id", "minutes"])
+    df = pd.read_sql(
+        "SELECT team_id, season, date, athlete_id, minutes FROM player_game_logs",
+        db.bind)
     if not df.empty:
         df["date"] = pd.to_datetime(df["date"])
         df["minutes"] = pd.to_numeric(df["minutes"], errors="coerce").fillna(0.0)
     return df
+
+
+def _last_teams(player_logs: pd.DataFrame) -> Dict[int, pd.DataFrame]:
+    """Per season: the team each player last appeared for, strictly before each date."""
+    played = player_logs[player_logs["minutes"] > 0]
+    return {season: rows.pivot_table(index="date", columns="athlete_id", values="team_id", aggfunc="last")
+                        .reindex(sorted(player_logs.loc[player_logs["season"] == season, "date"].unique()))
+                        .ffill().shift(1)
+            for season, rows in played.groupby("season", sort=False)}
+
+
+def _moved(last_team: Dict[int, pd.DataFrame], season: int, team_id: int, panel: pd.DataFrame) -> pd.DataFrame:
+    """Who has already appeared for another team this season, before each game."""
+    if season not in last_team:                 # nobody played: no one can have moved
+        return pd.DataFrame(False, index=panel.index, columns=panel.columns)
+    before = last_team[season].reindex(index=panel.index, columns=panel.columns)
+    return before.notna() & (before != team_id)
 
 
 def compute_availability(
@@ -232,18 +234,25 @@ def compute_availability(
     based on their minutes share over the team's previous `window` games, and
     how much of that expected share actually did not take the floor?
 
-    The expectation is built with shift-then-roll inside the team, so a game
-    never contributes to its own availability figure. A player who leaves the
-    roster for good decays out of the window over `window` games rather than
-    counting as "injured" forever.
+    The expectation is built with shift-then-roll inside the team AND season, so
+    a game never contributes to its own availability figure, and a player who
+    left in the off-season is not "missing" from her old team. A season's first
+    game has no history, so its out_share is 0 by construction. A player traded
+    during a season stops counting once she has appeared for another team before
+    the game (known by then, so no look-ahead).
 
     Returns one row per (team_id, date) with `out_share` in 0..1.
     """
+    required = {"team_id", "season", "date", "athlete_id", "minutes"}
+    missing_cols = required - set(player_logs.columns)
+    if missing_cols:
+        raise ValueError(f"compute_availability: player logs are missing {sorted(missing_cols)}")
     if player_logs.empty:
         return pd.DataFrame(columns=["team_id", "date", "out_share"])
 
+    last_team = _last_teams(player_logs)
     records = []
-    for team_id, group in player_logs.groupby("team_id", sort=False):
+    for (team_id, season), group in player_logs.groupby(["team_id", "season"], sort=False):
         # Dense games x players grid; absent from a box score means 0 minutes.
         panel = (group.pivot_table(index="date", columns="athlete_id",
                                    values="minutes", aggfunc="sum")
@@ -255,7 +264,7 @@ def compute_availability(
         share = panel.div(team_minutes, axis=0).fillna(0.0)
 
         expected = share.shift(1).rolling(window, min_periods=1).mean()
-        missing = (panel <= 0) & expected.notna()
+        missing = (panel <= 0) & expected.notna() & ~_moved(last_team, season, team_id, panel)
         out_share = (expected.where(missing, 0.0)).sum(axis=1)
 
         records.append(pd.DataFrame({
@@ -265,6 +274,100 @@ def compute_availability(
         }))
 
     return pd.concat(records, ignore_index=True)
+
+
+def returning_shares(player_logs: pd.DataFrame) -> Dict[Tuple[int, int], float]:
+    """{(season, team id): share of the team's minutes last season held by players on its
+    roster now}. The roster is the names in its first box score of the season, including
+    those who sat. A returning player absent from that box counts as lost, even if back for
+    game 2: later appearances would look ahead, and only a preseason roster source would fix
+    it. Nothing for a team with no last season."""
+    played = player_logs[player_logs["minutes"] > 0]
+    minutes = played.groupby(["season", "team_id", "athlete_id"])["minutes"].sum()
+    shares: Dict[Tuple[int, int], float] = {}
+    for (season, team), rows in player_logs.groupby(["season", "team_id"], sort=False):
+        if (season - 1, team) not in minutes.index.droplevel("athlete_id"):
+            continue
+        last = minutes.loc[(season - 1, team)]
+        roster = rows.loc[rows["date"] == rows["date"].min(), "athlete_id"]
+        shares[(season, team)] = float(last[last.index.isin(roster)].sum() / last.sum())
+    return shares
+
+
+QUALITY_SHRINK_MINUTES = 200.0   # a player's rate counts for half after this many minutes
+QUALITY_WEIGHT_CAP = 3.0
+
+
+def game_impact(rows: pd.DataFrame) -> pd.Series:
+    """A box-score measure of one player's game (Hollinger's game score)."""
+    return (rows["pts"] + 0.4 * rows["fgm"] - 0.7 * rows["fga"] - 0.4 * (rows["fta"] - rows["ftm"])
+            + 0.7 * rows["orb"] + 0.3 * rows["drb"] + rows["stl"] + 0.7 * rows["ast"]
+            + 0.7 * rows["blk"] - 0.4 * rows["pf"] - rows["tov"])
+
+
+def load_player_impact(db: Session) -> pd.DataFrame:
+    """Player rows with `impact`, for the quality-weighted availability."""
+    df = pd.read_sql(
+        "SELECT team_id, season, date, athlete_id, minutes, pts, fgm, fga, ftm, fta, orb, drb, "
+        "stl, ast, blk, pf, tov FROM player_game_logs", db.bind)
+    df["date"] = pd.to_datetime(df["date"])
+    numeric = [c for c in df.columns if c not in ("team_id", "season", "date", "athlete_id")]
+    # A player who did not play has no line: all of her numbers are 0.
+    df[numeric] = df[numeric].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    df["impact"] = game_impact(df)
+    return df
+
+
+def quality_weights(minutes: pd.DataFrame, impact: pd.DataFrame) -> pd.DataFrame:
+    """Dates x players: her impact per minute before each date, shrunk toward the team's,
+    relative to the team's. 1.0 is an average player for this team; 1.0 too when there is
+    nothing to go on."""
+    prior_minutes, prior_impact = minutes.shift(1).cumsum(), impact.shift(1).cumsum()
+    team_rate = prior_impact.sum(axis=1) / prior_minutes.sum(axis=1).replace(0, np.nan)
+    shrink = pd.DataFrame(np.outer(team_rate.fillna(0.0), np.full(minutes.shape[1], QUALITY_SHRINK_MINUTES)),
+                          index=minutes.index, columns=minutes.columns)
+    rate = (prior_impact.fillna(0.0) + shrink) / (prior_minutes.fillna(0.0) + QUALITY_SHRINK_MINUTES)
+    return rate.div(team_rate.replace(0, np.nan), axis=0).clip(lower=0.0, upper=QUALITY_WEIGHT_CAP).fillna(1.0)
+
+
+def compute_quality_availability(
+    player_logs: pd.DataFrame, window: int = AVAILABILITY_WINDOW
+) -> pd.DataFrame:
+    """compute_availability with each missing player's share weighted by quality_weights.
+    One row per (team_id, date) with `out_quality`. Only earlier games are used."""
+    required = {"team_id", "season", "date", "athlete_id", "minutes", "impact"}
+    missing_cols = required - set(player_logs.columns)
+    if missing_cols:
+        raise ValueError(f"compute_quality_availability: player logs are missing {sorted(missing_cols)}")
+    if player_logs.empty:
+        return pd.DataFrame(columns=["team_id", "date", "out_quality"])
+
+    last_team = _last_teams(player_logs)
+    records = []
+    for (team_id, season), group in player_logs.groupby(["team_id", "season"], sort=False):
+        panel = (group.pivot_table(index="date", columns="athlete_id", values="minutes", aggfunc="sum")
+                      .sort_index().fillna(0.0))
+        if panel.empty:
+            continue
+        impact = (group.pivot_table(index="date", columns="athlete_id", values="impact", aggfunc="sum")
+                       .reindex(index=panel.index, columns=panel.columns).fillna(0.0))
+        share = panel.div(panel.sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0)
+        expected = share.shift(1).rolling(window, min_periods=1).mean()
+        missing = (panel <= 0) & expected.notna() & ~_moved(last_team, season, team_id, panel)
+        weighted = expected * quality_weights(panel, impact)
+        records.append(pd.DataFrame({"team_id": team_id, "date": panel.index,
+                                     "out_quality": weighted.where(missing, 0.0).sum(axis=1).to_numpy()}))
+    return pd.concat(records, ignore_index=True)
+
+
+def add_quality_features(games: pd.DataFrame, quality: pd.DataFrame) -> pd.DataFrame:
+    """Attach home/away quality-weighted missing share, 0 when unknown, as for out_share."""
+    df = games.copy()
+    for side in ("home", "away"):
+        df = df.merge(quality.rename(columns={"team_id": f"{side}_team_id", "out_quality": f"{side}_out_quality"}),
+                      on=[f"{side}_team_id", "date"], how="left")
+        df[f"{side}_out_quality"] = df[f"{side}_out_quality"].astype(float).fillna(0.0)
+    return df
 
 
 def add_availability_features(
@@ -284,37 +387,6 @@ def add_availability_features(
             on=[f"{side}_team_id", "date"], how="left")
         df[f"{side}_out_share"] = df[f"{side}_out_share"].fillna(0.0)
     return df
-
-
-# --------------------------------------------------------------------------
-# optional external signals  (improvements #6 and #7)
-# --------------------------------------------------------------------------
-def american_to_prob(odds: pd.Series) -> pd.Series:
-    """American moneyline -> implied probability (with vig still in)."""
-    odds = pd.to_numeric(odds, errors="coerce")
-    return np.where(odds < 0, -odds / (-odds + 100.0), 100.0 / (odds + 100.0))
-
-
-def add_market_probability(games: pd.DataFrame, odds: pd.DataFrame) -> pd.DataFrame:
-    """Vig-free market probability that the home team wins.
-
-    Used as the benchmark to beat. Kept out of the feature matrix by default:
-    a model fed the closing line mostly learns to copy it.
-    """
-    df = games.copy()
-    if odds is None or odds.empty:
-        df["market_home_prob"] = np.nan
-        return df
-
-    odds = odds.copy()
-    home_p = american_to_prob(odds["home_moneyline"])
-    away_p = american_to_prob(odds["away_moneyline"])
-    total = home_p + away_p
-    odds["market_home_prob"] = np.where(total > 0, home_p / total, np.nan)
-
-    return df.merge(
-        odds[["date", "home_team_id", "away_team_id", "market_home_prob"]],
-        on=["date", "home_team_id", "away_team_id"], how="left")
 
 
 # --------------------------------------------------------------------------
@@ -353,6 +425,9 @@ FEATURE_SETS: Dict[str, List[str]] = {
     # Lean plus the reconstructed availability signal.
     "lean_avail": ["d_elo", "d_off_rtg", "d_def_rtg", "d_net_rtg_short",
                    "home_court", "d_out_share"],
+    # Lean with each missing player's share weighted by her quality (B8).
+    "lean_avail_q": ["d_elo", "d_off_rtg", "d_def_rtg", "d_net_rtg_short",
+                     "home_court", "d_out_quality"],
     # Everything.
     "full": ["d_elo", "d_off_rtg", "d_def_rtg", "d_net_rtg_short",
              "d_efg", "d_opp_efg", "d_tov_pct", "d_opp_tov_pct",
@@ -361,6 +436,8 @@ FEATURE_SETS: Dict[str, List[str]] = {
 }
 # Availability difference (share of normal minutes missing, home minus away).
 INJURY_FEATURE = "d_out_share"
+# The same, weighted by each missing player's quality.
+QUALITY_FEATURE = "d_out_quality"
 
 
 def add_difference_features(games: pd.DataFrame) -> pd.DataFrame:
@@ -377,6 +454,8 @@ def add_difference_features(games: pd.DataFrame) -> pd.DataFrame:
 
     if "home_out_share" in df.columns:
         df[INJURY_FEATURE] = df["home_out_share"] - df["away_out_share"]
+    if "home_out_quality" in df.columns:
+        df[QUALITY_FEATURE] = df["home_out_quality"] - df["away_out_quality"]
 
     # No home court in a neutral-site season.
     df["home_court"] = (~df["season"].isin(NEUTRAL_SEASONS)).astype(float)
@@ -406,7 +485,7 @@ def build_dataset(
 
     ratings = elo.compute_elo(games[[
         "game_key", "date", "season", "home_team_id", "away_team_id",
-        "home_pts", "away_pts", "home_won"]])
+        "home_pts", "away_pts", "home_won"]], returning=returning_shares(load_player_logs(db)))
     games = games.merge(ratings, on="game_key", how="left")
 
     if include_injuries:
@@ -416,7 +495,7 @@ def build_dataset(
         # (predict.missing_share), never training.
         games = add_availability_features(
             games, compute_availability(load_player_logs(db)))
-    games = add_market_probability(games, load_odds(db))
+        games = add_quality_features(games, compute_quality_availability(load_player_impact(db)))
     games = add_difference_features(games)
 
     # Feature-set membership is explicit. Auto-appending the availability
@@ -434,8 +513,11 @@ def build_dataset(
     return games, feature_cols
 
 
-def team_form_snapshot(db: Session) -> Tuple[pd.DataFrame, Dict[int, float]]:
-    """Each team's latest rolling form and Elo, for predicting upcoming games."""
+def team_form_snapshot(db: Session, game_date: Optional[date] = None) -> Tuple[pd.DataFrame, Dict[int, float]]:
+    """Each team's latest rolling form and Elo, for predicting upcoming games.
+
+    `game_date` (default today) decides the season: on a later season's date the
+    ratings get the new-season pull, as they do in training."""
     logs = load_game_logs(db)
     logs = add_efficiency_metrics(logs)
     logs = add_rolling_features(logs)
@@ -444,7 +526,9 @@ def team_form_snapshot(db: Session) -> Tuple[pd.DataFrame, Dict[int, float]]:
 
     ratings = elo.final_ratings(games[[
         "game_key", "date", "season", "home_team_id", "away_team_id",
-        "home_pts", "away_pts", "home_won"]])
+        "home_pts", "away_pts", "home_won"]],
+        for_season=current_season(game_date or us_today()),
+        returning=returning_shares(load_player_logs(db)))
 
     # The rolling columns on a team's most recent row exclude that game, so
     # recompute them over the last games including it.

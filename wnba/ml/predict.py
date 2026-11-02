@@ -23,9 +23,10 @@ from sqlalchemy.orm import Session
 
 from wnba.ml import elo
 from wnba.ml import features
+from wnba.ml import names as player_names
 from wnba.db import SessionLocal
 from wnba.ml.train import MODEL_PATH
-from wnba.dates import us_today
+from wnba.dates import current_season, us_today
 
 
 @dataclass
@@ -52,6 +53,11 @@ class Predictor:
         self.teams = teams
         self.by_id = dict(zip(teams.id, teams.name))
         self.by_abbr = dict(zip(teams.abbreviation, teams.id))
+
+    @property
+    def uses_quality(self) -> bool:
+        """Whether missing_share must weight by quality for this model."""
+        return features.QUALITY_FEATURE in self.feature_cols
 
     def resolve(self, team: str | int) -> int:
         """Accept a team id, abbreviation or name."""
@@ -91,7 +97,9 @@ class Predictor:
         # Share of each side's normal minutes that will be missing. Defaults to
         # 0 (full strength) because nothing free reports availability ahead of
         # tip-off; pass it in from the injury report via `missing_share()`.
+        # A model has one of these two; home_out and away_out are for that one.
         row[features.INJURY_FEATURE] = float(home_out) - float(away_out)
+        row[features.QUALITY_FEATURE] = row[features.INJURY_FEATURE]
 
         return pd.DataFrame([{c: row.get(c, 0.0) for c in self.feature_cols}])
 
@@ -128,14 +136,33 @@ class Predictor:
         )
 
 
+def _quality_weights(season_rows: pd.DataFrame, day: date) -> pd.Series:
+    """features.quality_weights as of `day`, from a team's rows of this season before it."""
+    rows = season_rows.assign(date=pd.to_datetime(season_rows["date"]))
+    numeric = ["pts", "fgm", "fga", "ftm", "fta", "orb", "drb", "stl", "ast", "blk", "pf", "tov"]
+    rows[numeric] = rows[numeric].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    rows["impact"] = features.game_impact(rows)
+    days = sorted(rows["date"].unique()) + [pd.Timestamp(day)]
+    minutes = rows.pivot_table(index="date", columns="athlete_id", values="minutes", aggfunc="sum").reindex(days).fillna(0.0)
+    impact = rows.pivot_table(index="date", columns="athlete_id", values="impact", aggfunc="sum").reindex(days).fillna(0.0)
+    if minutes.empty:
+        return pd.Series(dtype=float)
+    return features.quality_weights(minutes, impact).iloc[-1]
+
+
 def missing_share(db: Session, team: str, players: List[str],
                   window: int = features.AVAILABILITY_WINDOW,
-                  strict: bool = True) -> tuple[float, List[dict]]:
+                  strict: bool = True,
+                  game_date: Optional[date] = None,
+                  quality: bool = False) -> tuple[float, List[dict]]:
     """Share of `team`'s normal minutes held by the named players.
 
     Uses the same definition as training (`compute_availability`): each
-    player's share of team minutes over the team's last `window` games. Names
-    match case-insensitively on any part, e.g. "sabally" or "Satou Sabally".
+    player's share of team minutes over the team's last `window` games of the
+    season of `game_date` (default today), strictly before that date. Before the
+    season's first game that is no games, so every share is 0, as in training.
+    Names match by wnba.ml.names, on any part, e.g. "sabally" or "Satou Sabally".
+    `quality=True` weights each share as `compute_quality_availability` does.
 
     A player already out for most of the window has a small recent share, and
     that is intended: the team's recent form already reflects their absence,
@@ -148,39 +175,43 @@ def missing_share(db: Session, team: str, players: List[str],
     from wnba.ml import rotation
 
     df = pd.read_sql("""
-        SELECT p.date, p.season, p.season_type, p.athlete_id, p.athlete_name, p.minutes
+        SELECT p.date, p.season, p.season_type, p.athlete_id, p.athlete_name, p.minutes,
+               p.pts, p.fgm, p.fga, p.ftm, p.fta, p.orb, p.drb, p.stl, p.ast, p.blk, p.pf, p.tov
         FROM player_game_logs p JOIN teams t ON t.id = p.team_id
         WHERE t.abbreviation = %(team)s""", db.bind, params={"team": team})
     if df.empty:
         raise ValueError(f"no player logs for {team}")
     df["minutes"] = pd.to_numeric(df["minutes"], errors="coerce").fillna(0.0)
+    day = game_date or us_today()
+    season = current_season(day)
+    names = df.drop_duplicates("athlete_id").set_index("athlete_id")["athlete_name"]
+    df = df[(df["season"] == season) & (pd.to_datetime(df["date"]) < pd.Timestamp(day))]
 
     # A4: in the playoffs, use the team's playoff games once it has enough;
     # before that, reweight regular-season shares by the playoff rotation.
-    league = pd.read_sql("SELECT DISTINCT season, season_type FROM player_game_logs", db.bind)
-    playoff = rotation.is_postseason(None, league)      # live use: today's date
-    season_now = df["season"].max()
-    po_dates = sorted(df.loc[(df["season"] == season_now)
-                             & (df["season_type"] == rotation.PLAYOFF_SEASON_TYPE), "date"].unique())
+    league = pd.read_sql("SELECT DISTINCT season, season_type, date FROM player_game_logs", db.bind)
+    playoff = rotation.is_postseason(day, league)
+    po_dates = sorted(df.loc[df["season_type"] == rotation.PLAYOFF_SEASON_TYPE, "date"].unique())
     use_po = playoff and len(po_dates) >= rotation.PLAYOFF_MIN_GAMES
     dates = (po_dates if use_po else sorted(df["date"].unique()))[-window:]
     recent = df[df["date"].isin(dates)]
     team_minutes = recent.groupby("date")["minutes"].sum()
-    per_game = recent.pivot_table(index="date", columns="athlete_id",
-                                  values="minutes", aggfunc="sum").reindex(dates).fillna(0.0)
-    shares = per_game.div(team_minutes, axis=0).fillna(0.0).mean()
+    # No games yet this season: an empty table, so every share below is 0.
+    per_game = (recent.pivot_table(index="date", columns="athlete_id",
+                                   values="minutes", aggfunc="sum").reindex(dates).fillna(0.0)
+                if dates else pd.DataFrame())
+    shares = per_game.div(team_minutes, axis=0).fillna(0.0).mean() if dates else pd.Series(dtype=float)
     if playoff and not use_po and shares.sum() > 0:
         rank = shares.rank(ascending=False, method="first").astype(int)
         mult = rank.map(lambda r: rotation.PLAYOFF_ROTATION_MULT.get(r, rotation.PLAYOFF_DEEP_BENCH_MULT))
         shares = shares * mult
         shares = shares / shares.sum() * per_game.div(team_minutes, axis=0).fillna(0.0).mean().sum()
-    names = df.drop_duplicates("athlete_id").set_index("athlete_id")["athlete_name"]
 
+    weights = _quality_weights(df, day) if quality else {}
     total, details = 0.0, []
     for query in players:
-        q = query.strip().lower()
-        exact = [a for a, n in names.items() if n and n.lower() == q]
-        matches = exact or [a for a, n in names.items() if n and q in n.lower()]
+        found = player_names.find_player(query, [n for n in names if n])
+        matches = [a for a, n in names.items() if n in found]
         if len(matches) != 1:
             if not matches and not strict:
                 details.append({"player": query.strip(), "share": 0.0,
@@ -191,6 +222,8 @@ def missing_share(db: Session, team: str, players: List[str],
             raise ValueError(f"{team}: {query!r} matched {found or 'nobody'}")
         aid = matches[0]
         share = float(shares.get(aid, 0.0))
+        if quality:
+            share *= float(weights.get(aid, 1.0))
         played = int((per_game[aid] > 0).sum()) if aid in per_game else 0
         details.append({"player": names[aid], "share": share,
                         "played_last_n": played, "window": len(dates)})
@@ -206,7 +239,8 @@ def expected_missing(players: List[dict]) -> float:
 
 def injury_scenarios(db: Session, predictor: "Predictor", home: str, away: str,
                      report: pd.DataFrame, neutral: bool = False,
-                     rates: Optional[dict] = None) -> dict:
+                     rates: Optional[dict] = None,
+                     game_date: Optional[date] = None) -> dict:
     """Win probability under an injury report (columns team, player, status).
 
     Each listed player's minutes share is weighted by how often players with
@@ -224,7 +258,10 @@ def injury_scenarios(db: Session, predictor: "Predictor", home: str, away: str,
         for r in report[report["team"] == team].itertuples(index=False):
             if r.status == "Available":
                 continue
-            share, det = missing_share(db, team, [r.player], strict=False)
+            options = {} if game_date is None else {"game_date": game_date}
+            if getattr(predictor, "uses_quality", False):
+                options["quality"] = True
+            share, det = missing_share(db, team, [r.player], strict=False, **options)
             players.append({"player": r.player, "status": r.status,
                             "source": getattr(r, "source", ""), "share": share,
                             "p_play": float(rates.get(r.status, 0.5)),
@@ -266,12 +303,12 @@ def format_scenarios(s: dict) -> str:
     return chr(10).join(lines)
 
 
-def build_predictor(db: Session) -> Predictor:
+def build_predictor(db: Session, game_date: Optional[date] = None) -> Predictor:
     import joblib
     if not MODEL_PATH.exists():
         raise SystemExit(f"no trained model at {MODEL_PATH} -- run: python -m wnba.ml.train")
     bundle = joblib.load(MODEL_PATH)
-    form, ratings = features.team_form_snapshot(db)
+    form, ratings = features.team_form_snapshot(db, game_date)
     return Predictor(bundle, form, ratings, features.load_teams(db))
 
 
@@ -311,9 +348,11 @@ def main() -> None:
                         help="game date, used to judge stale injury listings")
     args = parser.parse_args()
 
+    from wnba.doctor import warn_if_stale
+    warn_if_stale()
     db = SessionLocal()
     try:
-        predictor = build_predictor(db)
+        predictor = build_predictor(db, args.date)
         result = predictor.predict(args.home, args.away, args.neutral,
                                    args.home_rest, args.away_rest)
         # --home/--away accept a name or id too; the report is keyed by abbreviation
@@ -324,7 +363,8 @@ def main() -> None:
             from wnba.scraping.official_injuries import combined_report, measure_play_rates
             report = combined_report(db, args.date)
             s = injury_scenarios(db, predictor, home_abbr, away_abbr,
-                                 report, args.neutral, rates=measure_play_rates(db))
+                                 report, args.neutral, rates=measure_play_rates(db),
+                                 game_date=args.date)
     finally:
         db.close()
 
