@@ -22,6 +22,7 @@ Usage:
         --stat pts --line 21.5 --over-odds 1.80 --under-odds 1.95
     python -m wnba.ml.props_log grade           # results from player box scores
     python -m wnba.ml.props_log report
+    python -m wnba.ml.props_log card --player "Naz Hillmon" --stat reb --line 3.5 --date 2026-10-26 --opponent GSV
     python -m wnba.ml.props_log list
 
 Stats: pts (points), reb (rebounds), ast (assists), fg3m (threes),
@@ -37,14 +38,14 @@ import logging
 import math
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from wnba.ml.tracking import expected_value, market_probability
+from wnba.ml.tracking import bookmaker_for, expected_value, market_probability, price_check
 from wnba.paths import DATA_DIR
 from wnba.dates import us_today
-from wnba.csvio import write_csv
+from wnba.csvio import add_column, write_csv
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ COLUMNS = ["game_date", "home", "away", "team", "player", "stat", "line",
            "model_mean", "model_p_over",
            "user_side", "user_prob", "tags", "note",
            "closing_over_odds", "closing_under_odds",
-           "actual", "result", "graded_at", "created_at"]
+           "actual", "result", "graded_at", "created_at", "bookmaker"]
 NUMERIC = ["line", "over_odds", "under_odds", "model_mean", "model_p_over",
            "user_prob", "closing_over_odds", "closing_under_odds", "actual"]
 
@@ -163,7 +164,7 @@ def add_prop(home: str, away: str, game_date: date, player: str, stat: str, line
              over_odds: float, under_odds: Optional[float], pick: Optional[str] = None,
              confidence: Optional[float] = None, tags: Optional[str] = None,
              note: Optional[str] = None, auto_injuries: bool = False,
-             path: Path = LOG_PATH) -> dict:
+             bookmaker: Optional[str] = None, path: Path = LOG_PATH) -> dict:
     stat = norm_stat(stat)
     if pick is not None:
         pick = pick.strip().lower()
@@ -192,6 +193,7 @@ def add_prop(home: str, away: str, game_date: date, player: str, stat: str, line
         "closing_over_odds": None, "closing_under_odds": None,
         "actual": None, "result": None, "graded_at": None,
         "created_at": _now() if i is None else df.at[i, "created_at"],
+        "bookmaker": bookmaker if bookmaker else (None if i is None else df.at[i, "bookmaker"]),
     }
     if i is None:
         df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
@@ -207,10 +209,19 @@ def add_prop(home: str, away: str, game_date: date, player: str, stat: str, line
                 continue                        # keep the odds the user's pick was taken at
             df.at[i, k] = v
     write_log(df, path)
+    if pick is not None:
+        odds, other = (over_odds, under_odds) if pick == "over" else (under_odds, over_odds)
+        print(price_check(confidence, odds, other, p_over if pick == "over" else 1 - p_over))
     return row
 
 
-def add_file(csv_path: Path, auto_injuries: bool = False, path: Path = LOG_PATH) -> int:
+def backfill_bookmaker(path: Path = LOG_PATH) -> bool:
+    """Add the bookmaker column by date, leaving every other byte of the log alone."""
+    return add_column(path, "bookmaker", lambda r: bookmaker_for(r["game_date"], bool(r["over_odds"])))
+
+
+def add_file(csv_path: Path, auto_injuries: bool = False, path: Path = LOG_PATH,
+             bookmaker: Optional[str] = None) -> int:
     lines = pd.read_csv(csv_path)
     n = 0
     for r in lines.itertuples(index=False):
@@ -218,7 +229,7 @@ def add_file(csv_path: Path, auto_injuries: bool = False, path: Path = LOG_PATH)
         add_prop(r.home.upper(), r.away.upper(), date.fromisoformat(str(r.date)), r.player,
                  r.stat, float(r.line), float(r.over_odds), get("under_odds"),
                  pick=get("pick"), confidence=get("confidence"), tags=get("tags"),
-                 auto_injuries=auto_injuries, path=path)
+                 auto_injuries=auto_injuries, bookmaker=bookmaker, path=path)
         n += 1
     return n
 
@@ -415,6 +426,59 @@ def rank_pending(path: Path = LOG_PATH) -> None:
               f"{r.model_p_over:7.1%} {mkt:5.1%} {r.best_side:>5} {odds:5.2f} {r.best_ev:+7.1%}  {you}")
 
 
+def _backed_side(r, who: str) -> Optional[str]:
+    """The side `who` backs on a prop; None if none, or an under on a one-sided ladder."""
+    side = ("over" if r.model_p_over >= 0.5 else "under") if who == "model" else r.user_side
+    return None if side is None or (side == "under" and _missing(r.under_odds)) else side
+
+
+def split_record(rows: pd.DataFrame, who: str) -> dict:
+    n = won = 0
+    units = 0.0
+    for r in rows.itertuples():
+        side = _backed_side(r, who)
+        if side is None:
+            continue
+        odds = r.over_odds if side == "over" else r.under_odds
+        hit = r.result == side
+        n += 1
+        won += hit
+        units += (odds - 1) if hit else -1.0
+    return {"n": n, "won": won, "units": units}
+
+
+def split_table(rows: pd.DataFrame, who: str, column: str) -> List[dict]:
+    """One line per bucket of `column` (stat, side, kind or bookmaker): the record of `who`
+    in it, plus the over rate and mean P(over) that show the lean M1 targets."""
+    if column == "side":
+        keys = pd.Series([_backed_side(r, who) for r in rows.itertuples()], index=rows.index, dtype="object")
+    elif column == "kind":
+        keys = rows["under_odds"].isna().map({True: "ladder", False: "over/under"})
+    else:
+        keys = rows[column]
+    out = []
+    for bucket in sorted(k for k in keys.dropna().unique()):
+        part = rows[keys == bucket]
+        settled = part[~part["result"].isin(["void", "push"])]
+        out.append({"bucket": bucket, **split_record(part, who),
+                    "over_rate": float((settled["result"] == "over").mean()),
+                    "mean_p_over": float(settled["model_p_over"].mean())})
+    return out
+
+
+def _print_splits(live: pd.DataFrame) -> None:
+    blocks = [("BY STAT", "stat"), ("OVER VS UNDER", "side"), ("LADDER VS OVER/UNDER", "kind")]
+    if live["bookmaker"].notna().any():
+        blocks.append(("BY BOOKMAKER", "bookmaker"))
+    for title, column in blocks:
+        print(f"\n{title}")
+        for who, label in (("model", "model"), ("you", "you")):
+            for s in split_table(live, who, column):
+                if s["n"]:
+                    print(f"  {label:6} {s['bucket']:11} {s['won']}-{s['n'] - s['won']}  {s['units']:+8.2f} units   "
+                          f"over rate {s['over_rate']:.0%}, mean P(over) {s['mean_p_over']:.0%}")
+
+
 def report(path: Path = LOG_PATH) -> None:
     df = read_log(path)
     done = df[df["result"].notna()]
@@ -460,8 +524,82 @@ def report(path: Path = LOG_PATH) -> None:
     over_rate = (live["result"] == "over").mean()
     print(f"\nover hit {over_rate:.0%} of settled props; model's mean P(over) was "
           f"{live['model_p_over'].mean():.0%}")
+    _print_splits(live)
     if len(live) < 50:
         print(f"note: {len(live)} settled props -- far too few to judge; keep logging.")
+
+
+# --------------------------------------------------------------------------
+# prop card
+# --------------------------------------------------------------------------
+def prop_card(history: pd.DataFrame, player: str, stat: str, line: float, game_date: date) -> dict:
+    """A player's recent games against a line, using only games before `game_date`."""
+    rows = history[(history["athlete_name"].str.lower() == player.lower())
+                   & (pd.to_datetime(history["date"]) < pd.Timestamp(game_date))].sort_values("date")
+    if rows.empty:
+        raise ValueError(f"no games for {player!r} before {game_date}")
+    last = rows.tail(10)
+    shown = pd.DataFrame({"date": pd.to_datetime(last["date"]), "value": last[stat].astype(float),
+                          "minutes": last["minutes"].astype(float)})
+    shown["hit"] = shown["value"] > line
+    season = rows[rows["season"] == rows["season"].iloc[-1]]
+    return {"player": rows["athlete_name"].iloc[-1], "stat": stat, "line": line, "date": game_date, "last": shown,
+            "hits": int(shown["hit"].sum()), "last10_avg": float(shown["value"].mean()),
+            "season_avg": float(season[stat].astype(float).mean()),
+            "minutes_recent": float(shown["minutes"].tail(3).mean()),
+            "minutes_earlier": float(shown["minutes"].iloc[:-3].mean()) if len(shown) > 3 else float("nan")}
+
+
+def format_card(card: dict, projection: Optional[Tuple[float, float]] = None,
+                opponent: Optional[Tuple[str, float]] = None, status: Optional[str] = None) -> str:
+    lines = [f"{card['player']}  {card['stat']} {card['line']}  as of {card['date']}",
+             f"  last 10: {card['hits']} of {len(card['last'])} over; average {card['last10_avg']:.1f}, "
+             f"season {card['season_avg']:.1f}",
+             f"  minutes: last 3 games {card['minutes_recent']:.1f}, the 7 before {card['minutes_earlier']:.1f}"]
+    if opponent:
+        lines.append(f"  opponent: {opponent[0]}, defensive rating {opponent[1]:.1f}")
+    if projection:
+        lines.append(f"  model: {projection[0]:.1f}, P(over) {projection[1]:.0%}")
+    lines.append(f"  injury report: {status or 'not listed'}")
+    for r in card["last"].itertuples():
+        lines.append(f"    {r.date:%Y-%m-%d}  {r.value:5.0f}  {'over ' if r.hit else 'under'}  {r.minutes:4.0f} min")
+    return "\n".join(lines)
+
+
+def _run_card(args) -> None:
+    from wnba.db import SessionLocal
+    from wnba.ml import features, names, props
+    from wnba.scraping.official_injuries import ARCHIVE_PATH, archived_report
+    from wnba.scraping.injuries import team_abbreviations
+    db = SessionLocal()
+    try:
+        history = props.load_player_games(db, args.date)
+        card = prop_card(history, args.player, norm_stat(args.stat), args.line, args.date)
+        ids = dict(pd.read_sql("SELECT abbreviation, id FROM teams", db.bind).itertuples(index=False, name=None))
+        abbr = {v: k for k, v in ids.items()}
+        player_rows = history[history["athlete_name"] == card["player"]].sort_values("date")
+        team, opp = abbr[player_rows["team_id"].iloc[-1]], args.opponent.upper() if args.opponent else None
+        if opp == team:
+            raise ValueError(f"{card['player']} plays for {team}: --opponent must be the other team")
+        home, away = (team, opp) if args.home else (opp, team)
+        projection = status = opponent = None
+        if opp:
+            res = props.project_game(home, away, args.date, as_of=args.date)
+            row = res[res["athlete_name"] == card["player"]].iloc[0]
+            mean = float(row[f"proj_{card['stat']}"])
+            projection = (mean, res.attrs["models"][card["stat"]].p_over(mean, args.line))
+            logs = features.add_efficiency_metrics(features.load_game_logs(db))
+            recent = logs[(logs["team_id"] == ids[opp]) & (logs["date"] < pd.Timestamp(args.date))].sort_values("date")
+            opponent = (opp, float(recent.tail(features.LONG_WINDOW)["def_rtg"].mean()))
+        moment = datetime.combine(args.date, datetime.max.time(), tzinfo=timezone.utc) if args.date < us_today() else datetime.now(timezone.utc)
+        listed = archived_report(args.date, moment, team_abbreviations(db), ARCHIVE_PATH)
+        listed = listed[listed["team"] == team]
+        found = {n: s for n, s in zip(listed["player"], listed["status"])
+                 if names.find_player(n, [card["player"]])}
+        status = next(iter(found.values()), None)
+    finally:
+        db.close()
+    print(format_card(card, projection, opponent, status))
 
 
 def list_log(path: Path = LOG_PATH) -> None:
@@ -492,10 +630,12 @@ def main() -> None:
     a.add_argument("--confidence", type=float)
     a.add_argument("--tags")
     a.add_argument("--note")
+    a.add_argument("--bookmaker", help="whose odds these are, e.g. ggbet")
     a.add_argument("--auto-injuries", action="store_true")
 
     f = sub.add_parser("add-file")
     f.add_argument("csv", type=Path)
+    f.add_argument("--bookmaker", help="whose odds these are, e.g. ggbet")
     f.add_argument("--auto-injuries", action="store_true")
 
     c = sub.add_parser("closing")
@@ -515,6 +655,14 @@ def main() -> None:
     r.add_argument("--actual", type=float)
     r.add_argument("--ladder", action="store_true", help="the one-sided rung, not the over/under")
 
+    cd = sub.add_parser("card", help="one screen on a player and a line")
+    cd.add_argument("--player", required=True)
+    cd.add_argument("--stat", required=True)
+    cd.add_argument("--line", type=float, required=True)
+    cd.add_argument("--date", type=date.fromisoformat, default=us_today())
+    cd.add_argument("--opponent", help="team abbreviation, for the defence and the model's projection")
+    cd.add_argument("--home", action="store_true", help="the player's team is at home")
+
     gr = sub.add_parser("grade")
     gr.add_argument("--espn", action="store_true",
                     help="use ESPN box scores directly (before player_game_logs catches up)")
@@ -525,13 +673,13 @@ def main() -> None:
     if args.cmd == "add":
         row = add_prop(args.home.upper(), args.away.upper(), args.date, args.player, args.stat,
                        args.line, args.over_odds, args.under_odds, args.pick, args.confidence,
-                       args.tags, args.note, args.auto_injuries)
+                       args.tags, args.note, args.auto_injuries, bookmaker=args.bookmaker)
         side, ev = _ev(row["model_p_over"], row["over_odds"], row["under_odds"])
         logger.info("logged %s %s %s: model projects %.1f, P(over) %.1f%%; best side %s EV %+.1f%%",
                     row["player"], row["stat"], row["line"], row["model_mean"],
                     100 * row["model_p_over"], side, 100 * ev)
     elif args.cmd == "add-file":
-        logger.info("logged %d props", add_file(args.csv, args.auto_injuries))
+        logger.info("logged %d props", add_file(args.csv, args.auto_injuries, bookmaker=args.bookmaker))
         rank_pending()
     elif args.cmd == "closing":
         if args.under_odds is None and not args.ladder:
@@ -545,6 +693,8 @@ def main() -> None:
     elif args.cmd == "grade":
         g, p = grade_espn() if args.espn else grade()
         logger.info("graded %d, still pending %d", g, p)
+    elif args.cmd == "card":
+        _run_card(args)
     elif args.cmd == "rank":
         rank_pending()
     elif args.cmd == "report":
