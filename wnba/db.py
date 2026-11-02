@@ -1,4 +1,6 @@
 import os
+from sqlalchemy import or_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from pathlib import Path
 
 from wnba.paths import ENV_FILE
@@ -43,3 +45,21 @@ engine = create_engine(
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
+
+
+def upsert_statement(model, rows, constraint: str):
+    """INSERT that updates a row already there when the source has changed it, so a later
+    box-score correction is applied. Unchanged rows are not rewritten, so the result's rowcount
+    is the rows new or changed. If a batch has one key twice, the last wins: Postgres refuses to
+    update a row twice in one statement."""
+    found = [c for c in model.__table__.constraints if c.name == constraint]
+    if not found:
+        raise ValueError(f"{model.__tablename__} has no constraint {constraint}")
+    keys = [c.name for c in found[0].columns]
+    unique = list({tuple(row[k] for k in keys): row for row in rows}.values())
+    stmt = pg_insert(model).values(unique)
+    columns = [c for c in unique[0] if c not in keys]
+    return stmt.on_conflict_do_update(
+        constraint=constraint,
+        set_={c: stmt.excluded[c] for c in columns},
+        where=or_(*[getattr(model, c).is_distinct_from(stmt.excluded[c]) for c in columns]))
