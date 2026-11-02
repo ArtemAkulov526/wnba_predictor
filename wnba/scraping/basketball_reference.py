@@ -19,11 +19,10 @@ from typing import Dict, Iterable, List, Optional
 from bs4 import BeautifulSoup
 from playwright.async_api import Page, async_playwright
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from wnba.dates import current_season
-from wnba.db import SessionLocal
+from wnba.db import SessionLocal, upsert_statement
 from wnba.models import GameLog, Team
 
 logger = logging.getLogger(__name__)
@@ -128,12 +127,17 @@ async def get_team_gamelog(
     if not rows:
         return 0
 
-    stmt = insert(GameLog).values(rows).on_conflict_do_nothing(constraint="uq_gamelog")
-    result = db.execute(stmt)
-    db.commit()
+    written = store_rows(db, rows)
     playoff_n = sum(1 for r in rows if r["is_playoff"])
-    logger.info("%s %s gamelog: %s scraped (%s playoff), %s new",
-                team_abbr, season, len(rows), playoff_n, result.rowcount)
+    logger.info("%s %s gamelog: %s scraped (%s playoff), %s new or changed",
+                team_abbr, season, len(rows), playoff_n, written)
+    return written
+
+
+def store_rows(db: Session, rows: List[dict]) -> int:
+    """Write scraped rows, applying later corrections. Returns rows new or changed."""
+    result = db.execute(upsert_statement(GameLog, rows, "uq_gamelog"))
+    db.commit()
     return result.rowcount
 
 

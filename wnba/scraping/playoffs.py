@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import ssl
 from typing import Dict, List
 
 import pandas as pd
@@ -45,10 +46,50 @@ SUM_COLS = {
 }
 
 
-def build_playoff_rows(season: int, team_ids: Dict[str, int]) -> List[dict]:
+class BoxscoreDownloadError(RuntimeError):
+    """The player box-score file could not be downloaded because of a certificate error."""
+
+
+def _is_certificate_error(exc: BaseException) -> bool:
+    return isinstance(exc, ssl.SSLError) or isinstance(getattr(exc, "reason", None), ssl.SSLError)
+
+
+def load_boxscore(season: int):
+    """The season's player box scores. The certificate error here has been intermittent and
+    has gone away on a retry, so it gets one retry, then a clear error that keeps the original
+    message (host and chain, when it has them). Certificate checks are never turned off."""
     from sportsdataverse.wnba import load_wnba_player_boxscore
 
-    df = load_wnba_player_boxscore(seasons=[season], return_as_pandas=True)
+    for attempt in (1, 2):
+        try:
+            return load_wnba_player_boxscore(seasons=[season], return_as_pandas=True)
+        except OSError as exc:
+            if not _is_certificate_error(exc):
+                raise
+            if attempt == 2:
+                raise BoxscoreDownloadError(f"{season}: certificate error downloading player box scores: {exc}") from exc
+            logger.warning("%s: certificate error, retrying once: %s", season, exc)
+
+
+def store_rows(db, rows: List[dict]) -> int:
+    """Fill gaps only. These rows are sums of player lines, and basketball-reference stays the
+    source of record, so a row already there is never replaced, unlike in the two main scrapers."""
+    result = db.execute(insert(GameLog).values(rows).on_conflict_do_nothing(constraint="uq_gamelog"))
+    db.commit()
+    return result.rowcount
+
+
+def cross_check_rows(season: int, team_ids: Dict[str, int]) -> List[dict]:
+    """build_playoff_rows, reporting a failed download instead of stopping the other seasons."""
+    try:
+        return build_playoff_rows(season, team_ids)
+    except BoxscoreDownloadError as exc:
+        logger.warning("cross-check skipped for %s: %s", season, exc)
+        return []
+
+
+def build_playoff_rows(season: int, team_ids: Dict[str, int]) -> List[dict]:
+    df = load_boxscore(season)
     if df is None or df.empty:
         return []
     df = df[df["season_type"] == PLAYOFF_SEASON_TYPE].copy()
@@ -117,15 +158,12 @@ def main() -> None:
         team_ids = dict(db.execute(select(Team.abbreviation, Team.id)).all())
         total = 0
         for season in range(args.from_season, args.to_season + 1):
-            rows = build_playoff_rows(season, team_ids)
+            rows = cross_check_rows(season, team_ids)
             if not rows:
                 continue
-            result = db.execute(
-                insert(GameLog).values(rows).on_conflict_do_nothing(constraint="uq_gamelog"))
-            db.commit()
-            total += result.rowcount
-            logger.info("%s playoffs: %s team-games rebuilt, %s new",
-                        season, len(rows), result.rowcount)
+            added = store_rows(db, rows)
+            total += added
+            logger.info("%s playoffs: %s team-games rebuilt, %s new", season, len(rows), added)
         logger.info("DONE: %s new playoff rows", total)
     finally:
         db.close()

@@ -20,10 +20,9 @@ from typing import Dict, List
 
 import pandas as pd
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 
 from wnba.dates import current_season
-from wnba.db import SessionLocal
+from wnba.db import SessionLocal, upsert_statement
 from wnba.models import PlayerGameLog, Team
 
 logger = logging.getLogger(__name__)
@@ -85,14 +84,27 @@ def _nullable_str(value):
     return text or None
 
 
+CHUNK = 2000
+
+
+def store_rows(db, rows: List[dict]) -> int:
+    """Write rows, applying later corrections, CHUNK at a time. Returns rows new or changed."""
+    written = 0
+    for start in range(0, len(rows), CHUNK):
+        result = db.execute(upsert_statement(PlayerGameLog, rows[start:start + CHUNK], "uq_player_game"))
+        written += result.rowcount
+        db.commit()
+    return written
+
+
 def load_season(db, season: int, team_ids: Dict[str, int]) -> int:
     """Download and store one season of player box scores."""
-    from sportsdataverse.wnba import load_wnba_player_boxscore
+    from wnba.scraping.playoffs import BoxscoreDownloadError, load_boxscore
 
     try:
-        df = load_wnba_player_boxscore(seasons=[season], return_as_pandas=True)
-    except Exception as exc:
-        logger.warning("season %s failed: %s: %s", season, type(exc).__name__, exc)
+        df = load_boxscore(season)
+    except BoxscoreDownloadError as exc:
+        logger.warning("season %s skipped: %s", season, exc)
         return 0
     if df is None or df.empty:
         logger.warning("season %s returned no rows", season)
@@ -135,17 +147,9 @@ def load_season(db, season: int, team_ids: Dict[str, int]) -> int:
                               else _nullable_float(value))
         rows.append(record)
 
-    written = 0
-    # Chunked so a season does not build one enormous statement.
-    for start in range(0, len(rows), 2000):
-        chunk = rows[start:start + 2000]
-        result = db.execute(
-            insert(PlayerGameLog).values(chunk)
-            .on_conflict_do_nothing(constraint="uq_player_game"))
-        written += result.rowcount
-        db.commit()
+    written = store_rows(db, rows)
 
-    logger.info("%s: %s rows read, %s new", season, len(rows), written)
+    logger.info("%s: %s rows read, %s new or changed", season, len(rows), written)
     return written
 
 
