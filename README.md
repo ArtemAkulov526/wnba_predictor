@@ -57,7 +57,8 @@ python scripts/migrate.py        # tables + constraints; safe to re-run
 python scripts/seed_teams.py     # the 15 franchises, incl. 2026 expansion teams
 ```
 
-**4. Load the data** (first run takes a while; later runs only fill gaps)
+**4. Load the data** (first run takes a while; later runs add new games
+and apply corrected box scores)
 
 ```powershell
 python -m wnba.scraping.basketball_reference     # team box scores incl. playoffs (3 s crawl delay)

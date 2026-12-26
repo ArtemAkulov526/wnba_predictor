@@ -37,13 +37,14 @@ PARLAY_PATH = DATA_DIR / "parlays.csv"
 COLUMNS = ["parlay_id", "name", "dates", "legs", "created_at"]
 
 
-def user_legs(dates: List[str], games_only: bool = False) -> pd.DataFrame:
+def user_legs(dates: List[str], games_only: bool = False, team_log: Path = tracking.LOG_PATH,
+              props_path: Path = props_log.LOG_PATH) -> pd.DataFrame:
     """Every logged pick on these US dates: odds taken, model probability,
     outcome (True won, False lost, None not settled yet) and `void` (a prop
     whose player did not play, or a push: the leg is dropped from a parlay
     and its single stake is returned)."""
     rows = []
-    g = tracking.read_log()
+    g = tracking.read_log(team_log)
     g = g[g["game_date"].astype(str).isin(dates) & g["user_pick"].notna() & g["home_odds"].notna()]
     for r in g.itertuples():
         home = r.user_pick == r.home
@@ -54,7 +55,7 @@ def user_legs(dates: List[str], games_only: bool = False) -> pd.DataFrame:
                      "model_p": r.model_home_prob if home else 1 - r.model_home_prob,
                      "won": won, "void": False})
     if not games_only:
-        p = props_log.read_log()
+        p = props_log.read_log(props_path)
         p = p[p["game_date"].isin(dates) & p["user_side"].notna()]
         for r in p.itertuples():
             over = r.user_side == "over"

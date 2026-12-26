@@ -6,7 +6,8 @@ series odds were recorded then.
 
 One row per pick in data/series_log.csv. The model's probability is stored when the pick is
 logged and never recomputed. A pick made after the series started is marked mid_series and
-reported apart. Odds are optional and typed in by hand.
+reported apart. Odds are optional and typed in by hand: --odds is the price of your pick, or of
+--high when you make none, and --other-odds is the other side's.
 
 Usage:
     python -m wnba.ml.series_log add --season 2027 --market semifinals --high GSV --low LVA \\
@@ -186,9 +187,11 @@ def _log_loss(probs: List[float], hits: List[bool]) -> Optional[float]:
 
 
 def _block(rows: pd.DataFrame) -> dict:
-    """Model vs owner on graded rows. Rows without odds count in accuracy but not in units."""
+    """Model vs owner on graded rows. Rows without odds count in accuracy but not in units.
+    `pick_odds` is the price of the owner's pick, or of `high` when there is none. The model's
+    units need a price on the side it takes, so each has its own count."""
     user_p, user_h, model_p, model_h, clv = [], [], [], [], []
-    user_correct = model_correct = units_n = no_odds = 0
+    user_correct = model_correct = units_n = model_units_n = no_odds = 0
     user_units = model_units = 0.0
     for r in rows.itertuples():
         # Below 50% the model backs "not `high`": the other team, or on a champion row, which
@@ -208,20 +211,22 @@ def _block(rows: pd.DataFrame) -> dict:
         if pd.isna(r.pick_odds):
             no_odds += 1
             continue
+        priced_side = r.high if r.user_pick is None else r.user_pick
+        model_odds = r.pick_odds if model_side == priced_side else r.other_odds
+        if pd.notna(model_odds):
+            model_units_n += 1
+            model_units += (model_odds - 1) if model_hit else -1.0
         if r.user_pick is not None:
             units_n += 1
             user_units += (r.pick_odds - 1) if r.user_pick == r.winner else -1.0
             if pd.notna(r.closing_pick_odds) and pd.notna(r.other_odds) and pd.notna(r.closing_other_odds):
                 clv.append(market_probability(r.closing_pick_odds, r.closing_other_odds)
                            - market_probability(r.pick_odds, r.other_odds))
-            if pd.notna(r.other_odds):
-                model_odds = r.pick_odds if model_side == r.user_pick else r.other_odds
-                model_units += (model_odds - 1) if model_hit else -1.0
     briers = lambda p, h: sum((x - float(y)) ** 2 for x, y in zip(p, h)) / len(p) if p else None
     return {"n": len(rows), "user_correct": user_correct, "model_correct": model_correct,
             "user_log_loss": _log_loss(user_p, user_h), "model_log_loss": _log_loss(model_p, model_h),
             "user_brier": briers(user_p, user_h), "model_brier": briers(model_p, model_h),
-            "units_n": units_n, "no_odds": no_odds, "user_units": user_units, "model_units": model_units,
+            "units_n": units_n, "model_units_n": model_units_n, "no_odds": no_odds, "user_units": user_units, "model_units": model_units,
             "clv": sum(clv) / len(clv) if clv else None, "clv_n": len(clv)}
 
 
@@ -247,8 +252,8 @@ def report(path: Path = LOG_PATH) -> None:
                   f"log loss you {fmt(s['user_log_loss'])}, model {fmt(s['model_log_loss'])}   "
                   f"Brier you {fmt(s['user_brier'])}, model {fmt(s['model_brier'])}")
             clv = "" if s["clv"] is None else f"   closing line value {s['clv']:+.1%} on {s['clv_n']}"
-            print(f"  {'':12} 1 unit each, {s['units_n']} with odds: you {s['user_units']:+.2f}, "
-                  f"model {s['model_units']:+.2f}; {s['no_odds']} without odds{clv}")
+            print(f"  {'':12} 1 unit each: you {s['user_units']:+.2f} on {s['units_n']}, "
+                  f"model {s['model_units']:+.2f} on {s['model_units_n']}; {s['no_odds']} without odds{clv}")
     print("\nnote: about 7 series a season is a small sample, and these are not added to the team or props totals.")
 
 
@@ -263,8 +268,8 @@ def main() -> None:
     a.add_argument("--state", default="0-0", help="wins so far, higher seed first")
     a.add_argument("--pick")
     a.add_argument("--confidence", type=float)
-    a.add_argument("--odds", type=float)
-    a.add_argument("--other-odds", type=float)
+    a.add_argument("--odds", type=float, help="price of your pick, or of --high when you make none")
+    a.add_argument("--other-odds", type=float, help="price of the other side")
     a.add_argument("--bookmaker")
     a.add_argument("--tags")
     a.add_argument("--note")

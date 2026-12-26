@@ -27,6 +27,8 @@ from datetime import date
 from pathlib import Path
 from bs4 import BeautifulSoup
 
+from wnba.csvio import write_csv
+
 logger = logging.getLogger(__name__)
 
 # market title (lower-case fragment) -> our stat key
@@ -220,9 +222,9 @@ def main() -> None:
                     int((ladder & keep).sum()), int(ladder.sum()), lo, hi)
     suffix = "_closing" if args.closing else ""
     csv = args.html.with_name(f"props_{args.date}_{args.away.upper()}@{args.home.upper()}{suffix}.csv")
-    pd.DataFrame({"home": args.home.upper(), "away": args.away.upper(), "date": args.date.isoformat(),
-                  "player": good["player"], "stat": good["stat"], "line": good["line"],
-                  "over_odds": good["over_odds"], "under_odds": good["under_odds"]}).to_csv(csv, index=False)
+    write_csv(pd.DataFrame({"home": args.home.upper(), "away": args.away.upper(), "date": args.date.isoformat(),
+                            "player": good["player"], "stat": good["stat"], "line": good["line"],
+                            "over_odds": good["over_odds"], "under_odds": good["under_odds"]}), csv)
     logger.info("%d written to %s", len(good), csv)
     if args.closing:
         from wnba.ml import props_log

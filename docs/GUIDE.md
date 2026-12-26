@@ -15,6 +15,9 @@ python -m wnba.ml.predict --home PHO --away DAL --auto-injuries # uses the lates
 
 python -m wnba.ml.tracking log --home PHO --away DAL --auto-injuries \
        --home-odds 2.77 --away-odds 1.40 --pick DAL --confidence 0.55 --tags injury
+python -m wnba.ml.tracking log --home PHO --away DAL --auto-injuries \
+       --spread-pick "DAL -3.5" --home-spread-odds 1.87 --away-spread-odds 1.95   # a spread bet: side and line
+python -m wnba.ml.tracking log --home PHO --away DAL --spread "DAL -3.5"         # the line only; the model is graded at it
 python -m wnba.ml.tracking closing --home PHO --away DAL --date 2026-09-21 --home-odds 2.90 --away-odds 1.38
 python -m wnba.ml.tracking result --home PHO --away DAL --date 2026-09-21 --home-pts 90 --away-pts 85
 python -m wnba.ml.tracking grade                                # results from scraped box scores
@@ -98,11 +101,15 @@ as archived before the pick. It writes its own CSV and never changes the log.
 python -m wnba.doctor                                 # is the data fresh? other commands print this too
 python -m wnba.scraping.multi_lines data/lines.txt --home GSV --away ATL --date 2026-10-26 --log --bookmaker x
 python -m wnba.ml.bets add --date 2026-10-26 --bookmaker x --kind single --stake 10 --odds 1.79 --game GSV,ATL,GSV,1.79
+python -m wnba.ml.bets add --date 2026-10-26 --bookmaker x --kind parlay --stake 10 --odds 3.4 --parlay 7   # legs of a logged parlay
 python -m wnba.ml.bets settle                         # real bets, from the graded logs
 python -m wnba.ml.bets report
 python -m wnba.ml.series_log report                   # series and title picks, kept apart from the other totals
 python -m wnba.ml.line_movement --season 2026 --games # open to close, and the when-to-bet study
 ```
+
+A leg in `bets add` can carry its own date: `--game HOME,AWAY,PICK,ODDS,DATE`. `line_movement`
+also shows the closing line value of your picks, from the open and from the odds you logged.
 
 `multi_lines` reads books that offer several lines per player, from
 `wnba/scraping/ggbet_collect.js`, and logs each player-stat's main line. A name is left out with a
@@ -163,15 +170,17 @@ game being predicted.
 - **Four factors**, for and against — eFG%, turnover rate, rebound rates,
   free-throw rate.
 - **Form** — 20-game rolling window for stable quality, 5-game for recent form.
-- **Elo** — margin-of-victory weighted, regressed 25% toward the mean between
-  seasons.
+- **Elo** — margin-of-victory weighted. Every team starts a season pulled 25%
+  toward the mean; after its first game that pull becomes 0.75 × the share of last
+  season's minutes the team lost.
 - **Schedule** — rest days, back-to-backs, games in the last 7 days.
 - **Home court** — 0 for the 2020 bubble season (single neutral site).
 - **Availability** — the share of a team's normal minutes missing from the
-  lineup.
+  lineup, each player's share weighted by her box-score impact per minute.
 
 Not every feature is in the selected model: `train.py` compares feature sets on
-walk-forward log loss and saves the winner (currently "lean + availability").
+walk-forward log loss and saves the winner (currently "lean + quality-weighted
+availability").
 With ~2,000 games, the regularisation strength `C` is tuned the same way.
 
 ### Availability without an injury history
@@ -180,9 +189,11 @@ With ~2,000 games, the regularisation strength `C` is tuned the same way.
 the pipeline asks: given each player's minutes share over the team's previous
 10 games, how much expected court time did not appear? A starter sitting
 costs far more than a bench player. The window is shift-then-roll inside the
-team, so a game never feeds its own figure, and a player who leaves the roster
-decays out over 10 games instead of counting as injured forever. This needs no
-injury feed and covers all nine seasons.
+team and season, so a game never feeds its own figure, and a player who left in
+the off-season doesn't count as missing. A season's first game has no history, so
+its share is 0. A player traded during a season stops counting for her old team
+once she has appeared for another. This needs no injury feed and covers all nine
+seasons.
 
 **Training and live prediction use different sources for the same feature.**
 Injury reports only show *current* status, so they cannot train anything; the
@@ -199,6 +210,22 @@ Predictions are exactly symmetric: `P(A beats B) == 1 - P(B beats A)` at a
 neutral site. The scaler runs with `with_mean=False` and the regression with
 `fit_intercept=False`, so the log-odds are a pure linear form in the
 differences and negate when the teams swap.
+
+### Spreads
+
+The winner model's probability becomes an expected margin, `margin = σ · Φ⁻¹(p)`,
+with σ = 12.7 points (how far 2026 final margins landed from the closing spread).
+For a home spread `s`, the home side covers when the final margin plus `s` is above
+0. A whole-number line pushes on the exact margin, so
+P(win) = 1 − Φ((−s + 0.5 − margin) / σ) and the push takes the band of ±0.5
+around −s. `tracking log --spread` / `--spread-pick` prints the model's side, its
+P(cover) and its EV at the logged price (−110 when none is given). `report` adds a
+W-L-P record against the spread and the closing line value in points, from
+TeamRankings' close, or DraftKings' (ESPN) where TeamRankings has none.
+
+On 2026's closing spreads this margin doesn't beat the line (margin error
+12.72 vs the line's 12.59 points), and a season is too short to detect a small
+edge either way. The spread picks in the log are there to test that on 2027.
 
 ---
 

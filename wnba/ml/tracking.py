@@ -17,6 +17,11 @@ Usage:
     python -m wnba.ml.tracking log --home IND --away WAS --date 2026-09-22 \\
         --pick WAS --confidence 0.55 --tags fatigue,team-i-like \\
         --note "Clark and Boston played the World Cup"
+    python -m wnba.ml.tracking log --home IND --away WAS --date 2026-09-22 \\
+        --spread-pick "WAS +4.5" --home-spread-odds 1.87 --away-spread-odds 1.95
+                                                # a spread bet: side and line
+    python -m wnba.ml.tracking log --home IND --away WAS --spread "IND -4.5"
+                                                # the line only; the model is graded at it
 
     python -m wnba.ml.tracking result --home IND --away WAS --date 2026-09-22 \\
         --home-pts 77 --away-pts 93             # enter a final score by hand
@@ -33,9 +38,11 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from statistics import NormalDist
 from typing import Dict, List, Optional, Sequence
 
 import pandas as pd
@@ -64,7 +71,13 @@ COLUMNS = [
     "closing_home_prob",
     "home_pts", "away_pts", "home_won", "result_source",
     "created_at", "graded_at", "bookmaker", "auto_tags",
+    # Spreads, appended last so the columns above keep their bytes. The line and its
+    # prices are the bookmaker's at pick time, home view (-15 = home gives 15 points);
+    # user_spread_pick is the team backed at that line, empty when there is no spread pick.
+    "model_home_margin", "home_spread", "home_spread_odds", "away_spread_odds",
+    "spread_at", "user_spread_pick",
 ]
+SPREAD_ODDS_DEFAULT = 1.0 + 100 / 110     # -110, when no spread price was logged
 LIKED_PATH = DATA_DIR / "teams_i_like.csv"
 LIKED_COLUMNS = ["team", "reason", "since", "until"]
 # Which bookmaker's odds a row logged before the column existed carries, by date. Earlier
@@ -185,6 +198,94 @@ def spread_to_probability(home_spread: float, sigma: float = DEFAULT_MARGIN_SIGM
     return 0.5 * (1.0 + math.erf((-home_spread / sigma) / math.sqrt(2.0)))
 
 
+def margin_from_probability(home_prob: float, sigma: float = DEFAULT_MARGIN_SIGMA) -> float:
+    """P(home wins) -> expected home margin, the inverse of spread_to_probability."""
+    p = min(max(float(home_prob), 1e-4), 1 - 1e-4)
+    return sigma * NormalDist().inv_cdf(p)
+
+
+_SPREAD_RE = re.compile(r"^\s*([A-Za-z]{2,4})(?:\s+([+-]?\d+(?:\.\d+)?))?\s*$")
+
+
+def parse_spread(text: str, home: str, away: str) -> tuple[str, Optional[float]]:
+    """'GSV -15' -> ('GSV', home spread). The line is the named team's; the home spread
+    is returned (away +15 is home -15). 'GSV' alone gives ('GSV', None)."""
+    m = _SPREAD_RE.match(text or "")
+    if not m:
+        raise ValueError(f"spread {text!r}: write a team and its line, e.g. 'GSV -15'")
+    team = m.group(1).upper()
+    if team not in (home, away):
+        raise ValueError(f"spread {text!r}: the team must be {home} or {away}")
+    if m.group(2) is None:
+        return team, None
+    line = float(m.group(2))
+    return team, (line if team == home else -line) + 0.0      # + 0.0 turns -0.0 into 0.0
+
+
+def _is_whole(x: float) -> bool:
+    return abs(x - round(x)) < 1e-9
+
+
+def cover_probability(home_margin: float, home_spread: float, back_home: bool,
+                      sigma: float = DEFAULT_MARGIN_SIGMA) -> tuple[float, float, float]:
+    """(win, push, loss) for the side backed, with the final margin ~ Normal(home_margin, sigma).
+    The home side wins when margin + spread > 0; a whole-number line pushes on the exact margin,
+    except 0: games can't end tied."""
+    phi = NormalDist(home_margin, sigma).cdf
+    t = -home_spread                      # the margin the home side has to beat
+    if _is_whole(t) and abs(t) > 1e-9:
+        lo, hi = phi(t - 0.5), phi(t + 0.5)
+        win, push, loss = 1.0 - hi, hi - lo, lo
+    else:
+        win, push, loss = 1.0 - phi(t), 0.0, phi(t)
+    return (win, push, loss) if back_home else (loss, push, win)
+
+
+def model_spread_side(home_margin: float, home_spread: float) -> Optional[bool]:
+    """True: the model takes the home side of the line; False: away; None: exactly on it."""
+    edge = home_margin + home_spread
+    if abs(edge) < 1e-9:
+        return None
+    return edge > 0
+
+
+def spread_outcome(home_pts: int, away_pts: int, home_spread: float, back_home: bool) -> str:
+    """'win', 'push' or 'loss' for the side backed."""
+    c = (home_pts - away_pts) + home_spread
+    c = c if back_home else -c
+    return "win" if c > 1e-9 else "loss" if c < -1e-9 else "push"
+
+
+def spread_clv_points(taken_home_spread: float, closing_home_spread: float, back_home: bool) -> float:
+    """Points of closing line value: positive when the line closed against the side backed
+    (home taken at -5 that closes -7 is +2)."""
+    d = taken_home_spread - closing_home_spread
+    return d if back_home else -d
+
+
+def _side_line(home: str, away: str, home_spread: float, back_home: bool) -> str:
+    team, line = (home, home_spread) if back_home else (away, -home_spread)
+    return f"{team} {line + 0.0:+g}"
+
+
+def spread_price_check(home_margin: float, home_spread: float, home: str, away: str,
+                       back_home: bool, odds: Optional[float] = None,
+                       sigma: float = DEFAULT_MARGIN_SIGMA) -> str:
+    """One line on a spread bet: the model's margin and side, its P(cover) and EV for the side
+    backed. Without a price, -110 is assumed. Output only; nothing is refused."""
+    leader = home if home_margin >= 0 else away
+    win, push, loss = cover_probability(home_margin, home_spread, back_home, sigma)
+    price = odds if odds is not None else SPREAD_ODDS_DEFAULT
+    ev = win * (price - 1.0) - loss
+    side = model_spread_side(home_margin, home_spread)
+    model_side = "on the line" if side is None else _side_line(home, away, home_spread, side)
+    text = (f"spread: {_side_line(home, away, home_spread, back_home)}"
+            f" | model margin {leader} {abs(home_margin):+.1f}, model side {model_side}"
+            f" | model cover {win:.1%}" + (f", push {push:.1%}" if push > 0 else "")
+            + f" | model EV {ev:+.1%} at {price:.2f}" + ("" if odds is not None else " (-110 assumed)"))
+    return text
+
+
 # --------------------------------------------------------------------------
 # file storage
 # --------------------------------------------------------------------------
@@ -219,12 +320,14 @@ def _coerce(df: pd.DataFrame) -> pd.DataFrame:
     df["home_won"] = pd.array([_to_bool(v) for v in df["home_won"]], dtype="boolean")
     for col in ("model_home_prob", "user_home_prob", "home_odds", "away_odds",
                 "closing_home_spread", "closing_home_odds", "closing_away_odds",
-                "closing_home_prob"):
+                "closing_home_prob", "model_home_margin", "home_spread",
+                "home_spread_odds", "away_spread_odds"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     for col in ("home_pts", "away_pts"):
         df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
     for col in ("away", "home", "user_pick", "model_feature_set", "tags", "note",
-                "odds_at", "result_source", "created_at", "graded_at", "bookmaker", "auto_tags"):
+                "odds_at", "result_source", "created_at", "graded_at", "bookmaker", "auto_tags",
+                "spread_at", "user_spread_pick"):
         # Explicit object dtype: pandas 3 infers a string dtype from a plain
         # list and turns every None back into NaN, which then prints as "nan".
         df[col] = pd.Series(
@@ -280,6 +383,10 @@ def log_prediction(
     home_odds: Optional[float] = None,
     away_odds: Optional[float] = None,
     bookmaker: Optional[str] = None,
+    spread: Optional[str] = None,
+    spread_pick: Optional[str] = None,
+    home_spread_odds: Optional[float] = None,
+    away_spread_odds: Optional[float] = None,
     path: Path = LOG_PATH,
 ) -> dict:
     """Record a prediction. Re-logging an UNGRADED game updates it in place.
@@ -288,6 +395,13 @@ def log_prediction(
     adding your own pick later cannot silently overwrite an injury-adjusted
     number with a full-strength one. The note is also kept unless a new one
     is given.
+
+    Spreads: `spread` is the bookmaker's line ('GSV -15'); `spread_pick` is your bet,
+    a side with its line ('GSV -15') or a side alone when the line is given. Both are
+    optional; the model is graded at any logged line. A new line replaces the old
+    line's prices; re-logging without one keeps the stored line, prices and pick.
+    A new line on a row with a spread pick needs the pick restated, so a bet is never
+    graded at a line it wasn't placed at.
     """
     ids = _team_ids(db)
     for code in (home, away) + ((pick,) if pick else ()):
@@ -304,11 +418,39 @@ def log_prediction(
     if home_odds is not None:
         market_probability(home_odds, away_odds)          # validates > 1.0
 
+    line = None
+    if spread:
+        _, line = parse_spread(spread, home, away)
+        if line is None:
+            raise ValueError("--spread needs a line, e.g. 'GSV -15'")
+    spread_side = None
+    if spread_pick:
+        spread_side, pick_line = parse_spread(spread_pick, home, away)
+        if pick_line is not None:
+            if line is not None and abs(pick_line - line) > 1e-9:
+                raise ValueError(f"--spread {spread!r} and --spread-pick {spread_pick!r} give different lines")
+            line = pick_line
+    if (home_spread_odds is None) != (away_spread_odds is None):
+        raise ValueError("give both --home-spread-odds and --away-spread-odds")
+    if home_spread_odds is not None:
+        if line is None:
+            raise ValueError("spread odds need the line they are for (--spread or --spread-pick 'TEAM LINE')")
+        market_probability(home_spread_odds, away_spread_odds)   # validates > 1.0
+
     df = read_log(path)
     i = _find(df, game_date, home, away)
     existing = df.loc[i].to_dict() if i is not None else None
     if existing is not None and not pd.isna(existing["home_won"]):
         raise ValueError("that game is already graded; its prediction is locked")
+    old = existing or {}
+    old_line = old.get("home_spread", float("nan"))
+    if spread_side and line is None and pd.isna(old_line):
+        raise ValueError(f"--spread-pick {spread_pick!r} has no line: write 'TEAM LINE', e.g. 'GSV -15'")
+    old_pick = old.get("user_spread_pick")
+    if (old_pick and not spread_side and line is not None and not pd.isna(old_line)
+            and abs(line - old_line) > 1e-9):
+        raise ValueError(f"your spread bet was {_side_line(home, away, old_line, old_pick == home)}; "
+                         "a new line would move it. Restate it with --spread-pick 'TEAM LINE'")
 
     injuries_given = bool(home_out_players or away_out_players) or injury_report is not None
     if model_home_prob is None and injury_report is not None:
@@ -373,6 +515,12 @@ def log_prediction(
         "created_at": existing["created_at"] if existing else _now(),
         "graded_at": None,
         "bookmaker": bookmaker if bookmaker else (existing or {}).get("bookmaker"),
+        "model_home_margin": round(margin_from_probability(model_home_prob), 2),
+        "home_spread": line if line is not None else old.get("home_spread"),
+        "home_spread_odds": home_spread_odds if line is not None else old.get("home_spread_odds"),
+        "away_spread_odds": away_spread_odds if line is not None else old.get("away_spread_odds"),
+        "spread_at": _now() if line is not None else old.get("spread_at"),
+        "user_spread_pick": spread_side if spread_side else old.get("user_spread_pick"),
     }
     if i is None:
         df = pd.concat([df, _coerce(pd.DataFrame([row]))], ignore_index=True)
@@ -610,6 +758,28 @@ def attach_espn_closing(path: Path = LOG_PATH, odds_path: Optional[Path] = None)
     return updated
 
 
+def attach_espn_closing_spreads(path: Path = LOG_PATH, odds_path: Optional[Path] = None) -> int:
+    """Fill an EMPTY closing spread from DraftKings' closing line (wnba.scraping.espn_odds),
+    for finished games only. A spread already stored (e.g. TeamRankings') is kept, and the
+    closing probability is left to the moneyline. Returns rows updated."""
+    odds_path = Path(odds_path or DATA_DIR / "espn_odds.csv")
+    if not odds_path.exists():
+        return 0
+    o = pd.read_csv(odds_path, dtype={"game_date": str})
+    o = o[(o["status"] == "close") & o["home_spread"].notna()]
+    close = {(r.game_date, r.home, r.away): float(r.home_spread) for r in o.itertuples(index=False)}
+    df = read_log(path)
+    updated = 0
+    for i in df.index:
+        key = (str(df.at[i, "game_date"]), df.at[i, "home"], df.at[i, "away"])
+        if key in close and pd.isna(df.at[i, "closing_home_spread"]):
+            df.at[i, "closing_home_spread"] = close[key]
+            updated += 1
+    if updated:
+        write_log(df, path)
+    return updated
+
+
 def attach_closing_lines(path: Path = LOG_PATH,
                          lines_path: Optional[Path] = None) -> int:
     """Fill the closing spread for logged games from data/closing_lines.csv.
@@ -697,6 +867,67 @@ def betting_summary(df: pd.DataFrame, who: str = "user") -> Optional[dict]:
     return {"n_every": n_every, "units_every": round(every, 2),
             "n_value": n_value, "units_value": round(value, 2),
             "n_clv": len(clv), "mean_clv": sum(clv) / len(clv) if clv else None}
+
+
+def spread_summary(df: pd.DataFrame, who: str = "model") -> Optional[dict]:
+    """Against-the-spread record at the logged line, 1 unit per bet at the logged spread
+    price (-110 when none), for graded rows with a line. who="model": the side the model's
+    margin takes against the line (none when exactly on it); who="user": user_spread_pick.
+    Closing line value in points where a closing spread is stored."""
+    rows = df[df["home_won"].notna() & df["home_pts"].notna() & df["home_spread"].notna()]
+    if who == "user":
+        rows = rows[rows["user_spread_pick"].notna()]
+    out = {"n": 0, "won": 0, "lost": 0, "push": 0, "units": 0.0, "n_clv": 0, "mean_clv_pts": None}
+    clv = []
+    for r in rows.itertuples(index=False):
+        if who == "user":
+            back_home = r.user_spread_pick == r.home
+        else:
+            margin = (r.model_home_margin if not pd.isna(r.model_home_margin)
+                      else margin_from_probability(r.model_home_prob))
+            back_home = model_spread_side(margin, r.home_spread)
+            if back_home is None:
+                continue
+        result = spread_outcome(int(r.home_pts), int(r.away_pts), r.home_spread, back_home)
+        odds = r.home_spread_odds if back_home else r.away_spread_odds
+        odds = SPREAD_ODDS_DEFAULT if pd.isna(odds) else float(odds)
+        out["n"] += 1
+        if result == "win":
+            out["won"] += 1
+            out["units"] += odds - 1.0
+        elif result == "loss":
+            out["lost"] += 1
+            out["units"] -= 1.0
+        else:
+            out["push"] += 1
+        if not pd.isna(r.closing_home_spread):
+            clv.append(spread_clv_points(r.home_spread, r.closing_home_spread, back_home))
+    if out["n"] == 0:
+        return None
+    out["n_clv"] = len(clv)
+    out["mean_clv_pts"] = sum(clv) / len(clv) if clv else None
+    return out
+
+
+def print_spreads(done: pd.DataFrame) -> None:
+    lines, any_clv = [], False
+    for who, label in (("model", "model"), ("user", "you")):
+        s = spread_summary(done, who)
+        if s is None:
+            continue
+        any_clv = any_clv or s["mean_clv_pts"] is not None
+        text = (f"  {label:6} {s['n']:3d} bets   {s['won']}-{s['lost']}-{s['push']} (W-L-P)   "
+                f"{s['units']:+.2f} units")
+        if s["mean_clv_pts"] is not None:
+            pct = s["mean_clv_pts"] / (DEFAULT_MARGIN_SIGMA * math.sqrt(2 * math.pi))
+            text += (f"   closing line value {s['mean_clv_pts']:+.2f} pts (about {pct:+.1%})"
+                     f" on {s['n_clv']}")
+        lines.append(text)
+    if lines:
+        print("\nAGAINST THE SPREAD (1 unit at the logged line and price; -110 when no price)")
+        print("\n".join(lines))
+        if any_clv:
+            print("  closing line value: positive = you got a better number than the closing line")
 
 
 def _scraped_results(db: Session, since: str) -> pd.DataFrame:
@@ -923,6 +1154,7 @@ def report(db: Optional[Session] = None, clean_only: bool = False,
             print(f"  closing line value   {b['mean_clv']:+.1%} avg on {b['n_clv']} bets "
                   "(positive = the market moved your way)")
 
+    print_spreads(done)
     print_calibration(done)
 
     both = done[done["user_pick"].notna()]
@@ -990,8 +1222,14 @@ def list_log(path: Path = LOG_PATH) -> None:
                 p_pick = r.user_home_prob if back_home else 1 - r.user_home_prob
                 o = r.home_odds if back_home else r.away_odds
                 odds += f" EV(pick) {expected_value(p_pick, o):+.0%}"
+        spread = ""
+        if not pd.isna(r.home_spread):
+            spread = f"spread {_side_line(r.home, r.away, r.home_spread, True)}"
+            if r.user_spread_pick is not None:
+                spread += f" you {_side_line(r.home, r.away, r.home_spread, r.user_spread_pick == r.home)}"
+            spread += "  "
         print(f"{r.game_date}  {r.away}@{r.home}   model {r.model_pick} {side:5.1%}"
-              f"   you {you:9}  {result:18}  {odds:30} {r.tags or ''}{flag}")
+              f"   you {you:9}  {result:18}  {odds:30} {spread}{r.tags or ''}{flag}")
 
 
 def _live_report(db: Session, game_date: date) -> pd.DataFrame:
@@ -1021,6 +1259,11 @@ def main() -> None:
     p_log.add_argument("--home-odds", type=float, help="decimal odds on the home team, e.g. 2.00")
     p_log.add_argument("--away-odds", type=float, help="decimal odds on the away team, e.g. 1.75")
     p_log.add_argument("--bookmaker", help="whose odds these are, e.g. ggbet")
+    p_log.add_argument("--spread", help="the bookmaker's spread, a team and its line, e.g. \"GSV -15\"")
+    p_log.add_argument("--spread-pick",
+                       help="your spread bet: side and line, e.g. \"GSV -15\" (or just GSV with --spread)")
+    p_log.add_argument("--home-spread-odds", type=float, help="decimal price on the home side of the spread")
+    p_log.add_argument("--away-spread-odds", type=float, help="decimal price on the away side of the spread")
     p_log.add_argument("--auto-injuries", action="store_true",
                        help="use the latest injury report (official PDF, ESPN fallback)")
 
@@ -1062,6 +1305,7 @@ def main() -> None:
         logger.info("graded: %s won", row["home"] if row["home_won"] else row["away"])
         attach_espn_closing()
         attach_closing_lines()
+        attach_espn_closing_spreads()
         return
     if args.cmd == "closing":
         r = record_closing_odds(args.home.upper(), args.away.upper(), args.date,
@@ -1090,7 +1334,9 @@ def main() -> None:
                 home_out_players=args.home_out.split(",") if args.home_out else None,
                 away_out_players=args.away_out.split(",") if args.away_out else None,
                 injury_report=_live_report(db, args.date) if args.auto_injuries else None,
-                home_odds=args.home_odds, away_odds=args.away_odds, bookmaker=args.bookmaker)
+                home_odds=args.home_odds, away_odds=args.away_odds, bookmaker=args.bookmaker,
+                spread=args.spread, spread_pick=args.spread_pick,
+                home_spread_odds=args.home_spread_odds, away_spread_odds=args.away_spread_odds)
             backfill_auto_tags(LOG_PATH, team_games_for_tags(db), load_liked())
             p = row["model_home_prob"]
             pick = row["home"] if p >= 0.5 else row["away"]
@@ -1101,6 +1347,17 @@ def main() -> None:
                 back_home = (args.pick.upper() == row["home"]) if args.pick else p >= 0.5
                 odds, other = ((args.home_odds, args.away_odds) if back_home else (args.away_odds, args.home_odds))
                 print(price_check(args.confidence, odds, other, p if back_home else 1 - p))
+            s, m = row.get("home_spread"), row.get("model_home_margin")
+            if s is not None and not pd.isna(s):
+                pick = row.get("user_spread_pick")
+                side = (pick == row["home"]) if pick else model_spread_side(m, s)
+                if side is None:
+                    print(f"spread: {_side_line(row['home'], row['away'], s, True)} | "
+                          f"model margin equals the line; no side")
+                else:
+                    o = row.get("home_spread_odds") if side else row.get("away_spread_odds")
+                    o = None if o is None or pd.isna(o) else float(o)
+                    print(spread_price_check(m, s, row["home"], row["away"], side, o))
         elif args.cmd == "grade":
             graded, pending = grade_pending(db)
             if args.espn:
@@ -1108,8 +1365,10 @@ def main() -> None:
                 graded += from_espn
             ml = attach_espn_closing()
             closing = attach_closing_lines()
+            espn_spreads = attach_espn_closing_spreads()
             logger.info("graded %d, still pending %d; closing moneylines from ESPN %d, "
-                        "closing spreads attached to %d", graded, pending, ml, closing)
+                        "closing spreads attached to %d (+%d from ESPN)",
+                        graded, pending, ml, closing, espn_spreads)
         elif args.cmd == "report":
             report(db, clean_only=args.clean_only)
     finally:

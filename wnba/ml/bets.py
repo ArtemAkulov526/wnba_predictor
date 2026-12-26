@@ -12,6 +12,8 @@ Usage:
         --game GSV,ATL,GSV,1.79
     python -m wnba.ml.bets add --date 2026-10-26 --bookmaker ggbet --kind parlay --stake 10 --odds 3.4 \\
         --game GSV,ATL,GSV,1.79 --prop "Angel Reese,reb,9.5,over,1.9"
+    python -m wnba.ml.bets add ... --game GSV,ATL,GSV,1.79,2026-10-24     # a leg on another date than --date
+    python -m wnba.ml.bets add ... --kind parlay --odds 3.4 --parlay 7   # the legs of parlay 7 in parlays.csv
     python -m wnba.ml.bets settle                     # from the logs
     python -m wnba.ml.bets payout --id 3 --amount 16.5
     python -m wnba.ml.bets cashout --id 3 --amount 14
@@ -28,13 +30,13 @@ from typing import List, Optional
 import pandas as pd
 
 from wnba.csvio import write_csv
-from wnba.ml import props_log, tracking
+from wnba.ml import parlays, props_log, tracking
 from wnba.paths import DATA_DIR
 
 BETS_PATH = DATA_DIR / "bets.csv"
 KINDS = ("single", "parlay", "live", "builder")
 COLUMNS = ["id", "bet_date", "bookmaker", "kind", "stake", "currency", "odds", "legs", "status",
-           "settled_odds", "payout", "cashout", "profit"]
+           "settled_odds", "payout", "cashout", "profit", "parlay_id"]
 NUMERIC = ["stake", "odds", "settled_odds", "payout", "cashout", "profit"]
 
 
@@ -44,6 +46,29 @@ def game_leg(game_date: str, home: str, away: str, pick: str, odds: float) -> di
 
 def prop_leg(game_date: str, player: str, stat: str, line: float, side: str, odds: float) -> dict:
     return {"type": "prop", "date": game_date, "player": player, "stat": stat, "line": line, "side": side, "odds": odds}
+
+
+def parlay_legs(parlay_id: str, parlay_path: Path, team_log: Path, props_path: Path) -> List[dict]:
+    """The legs of a logged parlay (parlays.csv), each at the odds its pick was logged at."""
+    rows = parlays.read_parlays(parlay_path)
+    rows = rows[rows["parlay_id"] == str(parlay_id)]
+    if rows.empty:
+        raise ValueError(f"no parlay with id {parlay_id} in {Path(parlay_path).name}")
+    logged = parlays.user_legs(rows.iloc[0]["dates"].split(";"), team_log=team_log, props_path=props_path)
+    odds = {} if logged.empty else dict(zip(logged["leg"], logged["odds"]))
+    legs = []
+    for key in rows.iloc[0]["legs"].split("|"):
+        if key not in odds:
+            raise ValueError(f"parlay {parlay_id}: leg not among the logged picks: {key}")
+        kind, day, *rest = key.split(":")
+        if kind == "game":
+            game, pick = rest
+            away, home = game.split("@")
+            legs.append(game_leg(day, home, away, pick, float(odds[key])))
+        else:
+            player, stat, line, side = rest
+            legs.append(prop_leg(day, player, stat, float(line), side, float(odds[key])))
+    return legs
 
 
 def read_bets(path: Path = BETS_PATH) -> pd.DataFrame:
@@ -57,7 +82,7 @@ def read_bets(path: Path = BETS_PATH) -> pd.DataFrame:
 
 
 def add_bet(path: Path, bet_date: date, bookmaker: str, kind: str, stake: float, odds: float, legs: List[dict],
-            currency: str = "UAH") -> int:
+            currency: str = "UAH", parlay_id: Optional[str] = None) -> int:
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
     if stake <= 0:
@@ -69,7 +94,8 @@ def add_bet(path: Path, bet_date: date, bookmaker: str, kind: str, stake: float,
     df = read_bets(path)
     new_id = int(df["id"].max()) + 1 if len(df) else 1
     row = {"id": new_id, "bet_date": bet_date.isoformat(), "bookmaker": bookmaker, "kind": kind, "stake": stake,
-           "currency": currency, "odds": odds, "legs": json.dumps(legs, ensure_ascii=False), "status": "pending"}
+           "currency": currency, "odds": odds, "legs": json.dumps(legs, ensure_ascii=False), "status": "pending",
+           "parlay_id": parlay_id}
     new = pd.DataFrame([{c: row.get(c) for c in COLUMNS}])
     write_csv(new if df.empty else pd.concat([df, new], ignore_index=True), path)
     return new_id
@@ -188,14 +214,15 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(description="Real bets ledger.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add")
-    a.add_argument("--date", type=date.fromisoformat, required=True, help="US date of the game(s)")
+    a.add_argument("--date", type=date.fromisoformat, required=True, help="US date of the game(s); a leg can name its own")
     a.add_argument("--bookmaker", required=True)
     a.add_argument("--kind", choices=KINDS, required=True)
     a.add_argument("--stake", type=float, required=True)
     a.add_argument("--currency", default="UAH")
     a.add_argument("--odds", type=float, required=True, help="the odds taken for the whole bet")
-    a.add_argument("--game", action="append", default=[], help="HOME,AWAY,PICK,ODDS")
-    a.add_argument("--prop", action="append", default=[], help="PLAYER,STAT,LINE,SIDE,ODDS")
+    a.add_argument("--game", action="append", default=[], help="HOME,AWAY,PICK,ODDS[,DATE]")
+    a.add_argument("--prop", action="append", default=[], help="PLAYER,STAT,LINE,SIDE,ODDS[,DATE]")
+    a.add_argument("--parlay", metavar="ID", help="take the legs of this parlay in parlays.csv, instead of --game/--prop")
     for name in ("payout", "cashout"):
         p = sub.add_parser(name)
         p.add_argument("--id", type=int, required=True)
@@ -204,15 +231,24 @@ def main(argv: Optional[List[str]] = None) -> None:
     sub.add_parser("report")
     args = ap.parse_args(argv)
     if args.cmd == "add":
-        day = args.date.isoformat()
-        legs = []
+        if args.parlay and (args.game or args.prop):
+            raise ValueError("--parlay already gives the legs: leave out --game and --prop")
+        if args.parlay and args.kind not in ("parlay", "builder"):
+            raise ValueError(f"--parlay needs --kind parlay or builder, got {args.kind!r}")
+        legs = (parlay_legs(args.parlay, parlays.PARLAY_PATH, tracking.LOG_PATH, props_log.LOG_PATH)
+                if args.parlay else [])
+
+        def leg_day(own: List[str]) -> str:
+            return date.fromisoformat(own[0].strip()).isoformat() if own else args.date.isoformat()
+
         for text in args.game:
-            home, away, pick, odds = text.split(",")
-            legs.append(game_leg(day, home.upper(), away.upper(), pick.upper(), float(odds)))
+            home, away, pick, odds, *own = text.split(",", 4)
+            legs.append(game_leg(leg_day(own), home.upper(), away.upper(), pick.upper(), float(odds)))
         for text in args.prop:
-            player, stat, line, side, odds = text.split(",")
-            legs.append(prop_leg(day, player, props_log.norm_stat(stat), float(line), side.lower(), float(odds)))
-        print("bet", add_bet(BETS_PATH, args.date, args.bookmaker, args.kind, args.stake, args.odds, legs, args.currency))
+            player, stat, line, side, odds, *own = text.split(",", 5)
+            legs.append(prop_leg(leg_day(own), player, props_log.norm_stat(stat), float(line), side.lower(), float(odds)))
+        print("bet", add_bet(BETS_PATH, args.date, args.bookmaker, args.kind, args.stake, args.odds, legs, args.currency,
+                              args.parlay))
     elif args.cmd == "payout":
         record_payout(BETS_PATH, args.id, args.amount)
     elif args.cmd == "cashout":
